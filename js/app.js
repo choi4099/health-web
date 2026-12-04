@@ -1,13 +1,14 @@
 // 화면 이동(목록 → 상세 → 카메라 → 결과, 설정) — 안드로이드 MainActivity.kt + 화면들 이식
 import { BODY_PARTS } from "./pose/model.js";
 import { describeRule } from "./pose/scorer.js";
+import { describeMotion, motionOf } from "./pose/motion.js";
 import { CATEGORIES, DIFFICULTIES, Exercises } from "./data/exercises.js";
 import { CameraScreen, SessionStore } from "./ui/camera.js";
 import {
-  Good, Bad, Brand, Icons, MODEL_OPTIONS, Prefs, difficultyBadge, drawReferencePreview, esc, scoreColor, toast,
+  Good, Bad, Brand, Icons, MODEL_OPTIONS, Prefs, REP_OPTIONS, difficultyBadge, drawReferencePreview, esc, scoreColor, toast,
 } from "./ui/common.js";
 
-export const APP_VERSION = "1.0.0";
+export const APP_VERSION = "1.1.0";
 const app = document.getElementById("app");
 
 // ==================== 라우터 (주소 뒤의 #/... 로 화면 구분) ====================
@@ -32,6 +33,12 @@ const nav = {
 };
 
 let cleanup = null;
+let pendingReload = false;
+
+function applyUpdate() {
+  try { sessionStorage.setItem("health.updated", "1"); } catch { /* 무시 */ }
+  location.reload();
+}
 
 function parseRoute() {
   const h = location.hash.replace(/^#\/?/, "");
@@ -42,6 +49,7 @@ function parseRoute() {
 function render() {
   if (cleanup) { try { cleanup(); } catch (e) { console.error(e); } cleanup = null; }
   const { name, id } = parseRoute();
+  if (pendingReload && !["camera", "result"].includes(name)) return applyUpdate();
   const ex = id ? Exercises.byId(id) : null;
   document.body.classList.toggle("dark-screen", name === "camera");
   window.scrollTo(0, 0);
@@ -160,6 +168,7 @@ function section(title, body) {
 
 function renderDetail(ex) {
   const t = ex.template;
+  const md = describeMotion(motionOf(t.id), Prefs.reps);
   app.innerHTML = `
     ${topBar(ex.name, { back: true })}
     <main class="page with-bottom">
@@ -170,6 +179,14 @@ function renderDetail(ex) {
         <canvas class="ref-preview" aria-label="기준 자세 그림"></canvas>
         <p class="small muted">촬영 방법: ${esc(t.view.guide)}. 몸 전체가 화면에 들어오게 2~3m 떨어지세요.</p>`)}
       ${section("평가 항목", `<ul class="rules">${t.rules.map((r) => `<li>${esc(describeRule(r))}</li>`).join("")}</ul>`)}
+      ${section("측정 방법", `
+        <p><b>${esc(md.how)}</b></p>
+        <ul class="rules">
+          <li>몸 전체가 인식되면 그 위치를 기준으로 선을 고정합니다.</li>
+          ${md.lines.map((l) => `<li>동작 경로 – ${esc(l)}</li>`).join("")}
+          <li>위치 – ${esc(md.frame)}</li>
+          <li>선을 벗어나면 그 회차 점수에서 감점돼요.</li>
+        </ul>`)}
     </main>
     <div class="bottom-bar">
       <button class="btn primary big" data-act="start">${Icons.camera}<span>카메라로 자세 체크</span></button>
@@ -202,35 +219,75 @@ function renderResult(ex) {
     app.querySelector('[data-act="retry"]').onclick = () => nav.go(`#/camera/${ex.id}`, { replace: true });
     return;
   }
-  const e = result.best;
-  const issues = e.issues;
+  const reps = result.reps;
+  const isHold = result.mode === "hold";
+  const sub = isHold
+    ? `${result.seconds}초 버티기 평균 점수`
+    : `${reps.length}회 측정${reps.length < result.target ? ` (목표 ${result.target}회)` : ""} · 최고 ${result.best}점 · 최저 ${result.worst}점`;
+
+  // 문제점 모으기: 같은 문제는 한 번만, 몇 회차에서 나왔는지 함께 표시
+  const groups = new Map();
+  const add = (key, item, rep) => {
+    const g = groups.get(key) || { ...item, reps: [], dedSum: 0 };
+    g.reps.push(rep);
+    if (item.amount) {
+      g.dedSum += item.amount;
+      if (item.amount > (g.worstAmount ?? 0)) { g.worstAmount = item.amount; g.issue = item.issue; }
+    } else if ((item.score ?? 101) < (g.worstScore ?? 101)) { g.worstScore = item.score; g.issue = item.issue; }
+    groups.set(key, g);
+  };
+  for (const r of reps) {
+    for (const d of r.deductions) add(d.key, { kind: "ded", issue: d.issue, advice: d.advice, amount: d.amount }, r.index);
+    for (const x of r.form.issues || []) add(`rule:${x.rule.label}:${x.sideLabel || ""}`, { kind: "rule", issue: x.issue, advice: x.advice, score: x.score }, r.index);
+  }
+  const issues = [...groups.values()].sort((a, b) =>
+    (b.dedSum - a.dedSum) || (b.reps.length - a.reps.length) || ((a.worstScore ?? 101) - (b.worstScore ?? 101)));
+  const when = (g) => isHold ? "" : ` · ${reps.length}회 중 ${g.reps.length}회 (${g.reps.join("·")}회차)`;
+
+  // 세부 측정값: 회차 평균
+  const base = reps[0].form.results;
+  const detailRows = base.map((r0, i) => {
+    const ms = reps.map((r) => r.form.results[i]?.measured).filter((x) => x != null);
+    const ss = reps.map((r) => r.form.results[i]?.score).filter((x) => x != null);
+    const m = ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : null;
+    const s = ss.length ? Math.round(ss.reduce((a, b) => a + b, 0) / ss.length) : null;
+    return `<tr><td>${r0.rule.part.label} · ${esc(r0.rule.label)}${r0.sideLabel && reps.length === 1 ? ` (${r0.sideLabel})` : ""}</td>
+      <td>${m != null ? `${m}°` : "–"}</td><td style="color:${scoreColor(s)}">${s != null ? `${s}점` : "제외"}</td></tr>`;
+  }).join("");
+  const hidden = [...new Set(reps.flatMap((r) => (r.form.notVisible || []).map((x) => x.rule.label)))];
+
   app.innerHTML = `
     ${topBar(`${ex.name} 결과`, { back: true })}
     <main class="page">
       <div class="score-head">
-        <div class="score-circle" style="background:${scoreColor(e.total)}"><b>${e.total ?? 0}</b><span>종합 점수</span></div>
+        <div class="score-circle" style="background:${scoreColor(result.total)}"><b>${result.total}</b><span>종합 점수</span></div>
         <div>
-          <div class="grade">${grade(e.total)}</div>
-          <div class="small muted">5초 평균 ${result.averageTotal}점 · 분석 ${result.frames}프레임</div>
-          <div class="small muted">가장 좋았던 순간 기준</div>
+          <div class="grade">${grade(result.total)}</div>
+          <div class="small muted">${sub}</div>
+          <div class="small muted">자세 점수 − 경로·위치 감점</div>
         </div>
       </div>
+      ${isHold ? "" : section("회차별 점수", reps.map((r) => {
+        const ded = r.deductions.reduce((a, d) => a + d.amount, 0);
+        return `<div class="bar-row"><span class="bar-label">${r.index}회</span>
+          <div class="bar"><div style="width:${r.score}%;background:${scoreColor(r.score)}"></div></div>
+          <span class="bar-val">${r.score}점</span></div>
+          ${ded ? `<div class="rep-ded">자세 ${r.form.total}점 · 감점 -${ded} (${esc(r.deductions.map((d) => `${d.label} -${d.amount}`).join(", "))})</div>` : ""}`;
+      }).join(""))}
       ${section("부위별 점수", BODY_PARTS.map((p) => {
-        const v = e.parts[p.key];
+        const v = result.parts[p.key];
         return `<div class="bar-row"><span class="bar-label">${p.label}</span>
           <div class="bar"><div style="width:${v ?? 0}%;background:${scoreColor(v)}"></div></div>
           <span class="bar-val">${v ?? "해당 없음"}</span></div>`;
       }).join(""))}
       ${section("문제점과 개선 방법", (issues.length
-        ? issues.map((r, i) => `<div class="issue">
-            <div class="issue-h" style="color:${Bad}">${i + 1}. 문제점</div><div>${esc(r.issue)}</div>
-            <div class="issue-h" style="color:${Brand}">개선 방법</div><div>${esc(r.advice)}</div></div>`).join("")
+        ? issues.map((g, i) => `<div class="issue">
+            <div class="issue-h" style="color:${Bad}">${i + 1}. ${g.kind === "ded" ? `선 이탈 · 감점 -${g.dedSum}` : "자세 문제"}${when(g)}</div>
+            <div>${esc(g.issue)}</div>
+            <div class="issue-h" style="color:${Brand}">개선 방법</div><div>${esc(g.advice)}</div></div>`).join("")
         : `<p style="color:${Good}">문제점이 발견되지 않았어요. 지금 자세를 유지하세요! 👍</p>`) +
-        (e.notVisible.length ? `<p class="small muted">화면에 잘 안 보여 평가하지 못한 항목: ${esc(e.notVisible.map((r) => r.rule.label).join(", "))}</p>` : ""))}
-      ${section("세부 측정값", `<table class="detail-table">${e.results.map((r) => `
-        <tr><td>${r.rule.part.label} · ${esc(r.rule.label)}${r.sideLabel ? ` (${r.sideLabel})` : ""}</td>
-        <td>${r.measured != null ? `${Math.round(r.measured)}°` : "–"}</td>
-        <td style="color:${scoreColor(r.score)}">${r.score != null ? `${r.score}점` : "제외"}</td></tr>`).join("")}</table>`)}
+        (hidden.length ? `<p class="small muted">화면에 잘 안 보여 평가하지 못한 항목: ${esc(hidden.join(", "))}</p>` : ""))}
+      ${section(`세부 측정값${isHold ? "" : " (회차 평균)"}`, `<table class="detail-table">${detailRows}</table>`)}
       <div class="btn-row">
         <button class="btn outline big" data-act="list">목록으로</button>
         <button class="btn primary big" data-act="retry">다시 측정</button>
@@ -264,6 +321,9 @@ function renderSettings() {
       ${section("자세 인식 모델", Object.entries(MODEL_OPTIONS).map(([k, o]) => `
         <label class="radio"><input type="radio" name="model" value="${k}" ${k === current ? "checked" : ""}>
           <span><b>${o.label}</b><br><small class="muted">${o.desc}</small></span></label>`).join(""))}
+      ${section("측정 반복 횟수", `<div class="chips">${REP_OPTIONS.map((n) =>
+        `<button class="chip ${n === Prefs.reps ? "on" : ""}" data-reps="${n}">${n}회</button>`).join("")}</div>
+        <p class="small muted">반복 동작을 몇 번 측정할지 정합니다. 플랭크 같은 버티기 동작은 시간으로 측정해요.</p>`)}
       ${section("홈 화면에 추가 (앱처럼 쓰기)", installBody)}
       ${section("저장된 데이터 삭제", `
         <p class="small">이 기기에 저장된 모델 파일과 설정을 지웁니다. 다음에 열 때 다시 내려받아요.</p>
@@ -274,6 +334,11 @@ function renderSettings() {
   app.querySelectorAll('input[name="model"]').forEach((r) => r.onchange = () => {
     Prefs.model = r.value;
     toast(`인식 모델을 '${MODEL_OPTIONS[r.value].label}'(으)로 바꿨어요. 다음 측정부터 적용돼요.`);
+  });
+  app.querySelectorAll("[data-reps]").forEach((b) => b.onclick = () => {
+    Prefs.reps = Number(b.dataset.reps);
+    toast(`반복 동작을 ${b.dataset.reps}회 측정해요.`);
+    renderSettings();
   });
   app.querySelector('[data-act="install"]')?.addEventListener("click", async () => {
     if (!installPrompt) return;
@@ -301,6 +366,28 @@ if (history.state?.d == null) {
 }
 render();
 
+// ==================== 자동 업데이트 (재설치 필요 없음) ====================
+// 새 버전을 GitHub 에 올리면: 앱을 열거나 다시 화면에 띄울 때 확인 → 새 버전으로 바꾸고 알려 줌.
+// 측정 중이면 측정이 끝나고 목록·상세·설정 화면으로 갈 때 적용.
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
-  window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch((e) => console.warn("서비스 워커 등록 실패", e)));
+  const hadController = !!navigator.serviceWorker.controller;
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
+      const check = () => reg.update().catch(() => {});
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") check(); });
+      setInterval(check, 30 * 60 * 1000);
+    }).catch((e) => console.warn("서비스 워커 등록 실패", e));
+  });
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) return; // 처음 설치될 때는 새로고침하지 않음
+    pendingReload = true;
+    if (["camera", "result"].includes(parseRoute().name)) toast("새 버전이 있어요. 측정이 끝나면 적용돼요.");
+    else applyUpdate();
+  });
 }
+try {
+  if (sessionStorage.getItem("health.updated")) {
+    sessionStorage.removeItem("health.updated");
+    setTimeout(() => toast(`새 버전(${APP_VERSION})으로 업데이트됐어요.`), 400);
+  }
+} catch { /* 무시 */ }

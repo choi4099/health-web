@@ -171,4 +171,30 @@ export const Prefs = {
   set model(v) {
     try { localStorage.setItem("health.model", v); } catch { /* 저장 불가 환경은 무시 */ }
   },
+  /** 반복 동작 측정 횟수 */
+  get reps() {
+    try { const v = Number(localStorage.getItem("health.reps")); return REP_OPTIONS.includes(v) ? v : 3; } catch { return 3; }
+  },
+  set reps(v) {
+    try { localStorage.setItem("health.reps", String(v)); } catch { /* 무시 */ }
+  },
 };
+
+export const REP_OPTIONS = [3, 5, 10];
+
+/** 관절 떨림 줄이기 (지수 이동 평균). 잠깐 안 보인 관절은 바로 다시 따라감 */
+export class LandmarkSmoother {
+  constructor(alpha = 0.55) { this.alpha = alpha; this.prev = {}; }
+  smooth(skeleton) {
+    const out = {};
+    for (const [j, p] of Object.entries(skeleton)) {
+      const q = this.prev[j];
+      out[j] = q && p.conf >= 0.5 && q.conf >= 0.5
+        ? { x: q.x + (p.x - q.x) * this.alpha, y: q.y + (p.y - q.y) * this.alpha, conf: p.conf }
+        : { ...p };
+    }
+    this.prev = out;
+    return out;
+  }
+  reset() { this.prev = {}; }
+}

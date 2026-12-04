@@ -46,7 +46,7 @@ function get(s, j) {
   return p && p.conf >= MIN_CONF ? p : null;
 }
 
-function visibleSide(s) {
+export function visibleSide(s) {
   const mean = (side) => avg(G_ALL.map((gj) => s[jointOf(gj, side)]?.conf ?? 0));
   return mean(Side.LEFT) >= mean(Side.RIGHT) ? Side.LEFT : Side.RIGHT;
 }

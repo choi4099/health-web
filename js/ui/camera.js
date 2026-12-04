@@ -1,30 +1,45 @@
-// 카메라 화면: 실시간 자세 인식 + 기준 자세 겹쳐 보기 + 5초 측정 (안드로이드 CameraScreen.kt 이식)
+// 카메라 화면: 전신 인식 → 기준선(동작 경로·위치 테두리) 고정 → 반복 횟수 측정
 import { BODY_PARTS } from "../pose/model.js";
 import { MIN_CONF, ScoreSmoother, evaluate } from "../pose/scorer.js";
 import { detect, loadDetector } from "../pose/detector.js";
-import { Bad, Icons, Prefs, RefAligner, drawSkeleton, esc, fitCanvas, partColors, scoreColor, toast } from "./common.js";
+import { motionOf } from "../pose/motion.js";
+import { MeasureSession, calibrate, checkFullBody } from "../pose/session.js";
+import {
+  Bad, Good, Icons, LandmarkSmoother, Prefs, RefAligner, drawSkeleton, esc, fitCanvas, partColors, scoreColor, toast,
+} from "./common.js";
 
 /** 측정 결과를 결과 화면으로 넘기는 저장소 */
 export const SessionStore = { last: null };
 
-const RECORD_MS = 5000;
-const UI_INTERVAL_MS = 120; // 글자 영역은 초당 약 8번만 갱신 (깜빡임 방지)
+const UI_INTERVAL_MS = 120;     // 글자 영역은 초당 약 8번만 갱신 (깜빡임 방지)
+const BODY_STEADY_MS = 500;     // 몸 전체가 이 시간 동안 보이면 기준선 고정
+const WAIT_BODY_MS = 15000;     // 카운트다운 뒤 몸 전체를 기다리는 최대 시간
+const GUIDE = "rgba(255,255,255,0.9)";
+const GUIDE_FILL = "rgba(255,255,255,0.13)";
+const OUT = "rgba(217,72,59,0.95)";
+const OUT_FILL = "rgba(217,72,59,0.18)";
 
 export function CameraScreen(root, ex, nav) {
   const template = ex.template;
+  const motion = motionOf(template.id);
+  const repTarget = Prefs.reps;
+  const goalText = motion.mode === "hold" ? `${motion.seconds}초 버티기` : `${repTarget}회`;
+
   let useFront = true;
   let stream = null;
   let landmarker = null;
   let raf = 0;
   let lastVideoTime = -1;
-  let phase = "IDLE"; // IDLE · COUNTDOWN · RECORDING
-  let collected = [];
+  let phase = "IDLE"; // IDLE · COUNTDOWN · WAIT_BODY · RECORDING
   let timers = [];
   let destroyed = false;
   let wakeLock = null;
   let lastUi = 0;
-  let frame = null, ev = null;
+  let frame = null, ev = null, body = null, status = null;
+  let session = null, guide = null;
+  let bodySince = 0, waitStart = 0, shownReps = 0;
   const smoother = new ScoreSmoother();
+  const lm = new LandmarkSmoother();
 
   root.innerHTML = `
     <div class="cam">
@@ -40,7 +55,9 @@ export function CameraScreen(root, ex, nav) {
           <button class="icon-btn light" data-act="switch" aria-label="카메라 전환">${Icons.switchCam}</button>
         </div>
         <div class="live" data-el="live"></div>
+        <div class="cam-status" data-el="status"></div>
       </div>
+      <div class="rep-flash" data-el="flash"></div>
       <div class="cam-center" data-el="center"></div>
       <div class="cam-bottom">
         <div class="feedback" data-el="feedback">카메라와 자세 인식 모델을 준비하고 있어요…</div>
@@ -52,26 +69,39 @@ export function CameraScreen(root, ex, nav) {
   const video = $(".cam-video");
   const canvas = $(".cam-overlay");
   const liveEl = $('[data-el="live"]');
+  const statusEl = $('[data-el="status"]');
+  const flashEl = $('[data-el="flash"]');
   const centerEl = $('[data-el="center"]');
   const feedbackEl = $('[data-el="feedback"]');
   const startBtn = $('[data-act="start"]');
 
   renderLive({});
 
-  root.querySelector('[data-act="back"]').onclick = () => nav.back(`#/ex/${ex.id}`);
-  root.querySelector('[data-act="switch"]').onclick = () => {
+  $('[data-act="back"]').onclick = () => nav.back(`#/ex/${ex.id}`);
+  $('[data-act="switch"]').onclick = () => {
     if (phase !== "IDLE") return;
     useFront = !useFront;
     smoother.reset();
+    lm.reset();
     startCamera();
   };
-  startBtn.onclick = () => { if (phase === "IDLE" && isReady()) startCountdown(); };
+  startBtn.onclick = () => {
+    if (phase === "IDLE") { if (isReady()) startCountdown(); }
+    else stopMeasuring(true);
+  };
 
-  const isReady = () => !!(stream && landmarker);
+  const isReady = () => !!(stream && landmarker) || !!window.__healthTestFeed;
 
   function updateStartButton() {
-    startBtn.disabled = !isReady() || phase !== "IDLE";
-    startBtn.textContent = phase !== "IDLE" ? "측정 중…" : isReady() ? "측정 시작 (5초)" : "준비 중…";
+    if (phase === "IDLE") {
+      startBtn.disabled = !isReady();
+      startBtn.textContent = isReady() ? `측정 시작 (${goalText})` : "준비 중…";
+      startBtn.classList.remove("stop");
+    } else {
+      startBtn.disabled = false;
+      startBtn.textContent = phase === "RECORDING" ? "측정 끝내기" : "취소";
+      startBtn.classList.add("stop");
+    }
   }
 
   function showCenter(html, cls = "") {
@@ -137,40 +167,68 @@ export function CameraScreen(root, ex, nav) {
     updateStartButton();
   }
 
-  // ---------- 화면 꺼짐 방지 ----------
+  // ---------- 화면 꺼짐 방지 / 다른 앱으로 전환 ----------
   async function keepAwake() {
     try { wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* 지원하지 않으면 무시 */ }
   }
-  const onVisibility = () => { if (document.visibilityState === "visible" && !destroyed) keepAwake(); };
+  const onVisibility = () => {
+    if (destroyed) return;
+    if (document.visibilityState === "hidden" && phase !== "IDLE") {
+      stopMeasuring(false);
+      toast("화면을 벗어나서 측정을 멈췄어요. 다시 시작해 주세요.");
+    }
+    if (document.visibilityState === "visible") keepAwake();
+  };
   document.addEventListener("visibilitychange", onVisibility);
 
   // ---------- 인식 루프 ----------
   function tick() {
     if (destroyed) return;
     raf = requestAnimationFrame(tick);
+    // 개발용 시험 입력: window.__healthTestFeed 가 있으면 카메라 대신 그 관절 데이터를 사용 (일반 사용 시 없음)
+    if (window.__healthTestFeed) { onFrame(window.__healthTestFeed()); return; }
     if (!landmarker || !stream || video.readyState < 2 || video.videoWidth === 0) return;
     if (video.currentTime === lastVideoTime) return;
     lastVideoTime = video.currentTime;
     let f;
     try { f = detect(landmarker, video); } catch (e) { console.error(e); return; }
+    f.skeleton = lm.smooth(f.skeleton);
     onFrame(f);
   }
 
   function onFrame(f) {
+    const now = performance.now();
     const e = evaluate(template, f.skeleton);
     frame = f; ev = e;
+    body = checkFullBody(template, f.skeleton, f.imageWidth, f.imageHeight);
     const live = { total: smoother.smooth("total", e.total) };
     for (const p of BODY_PARTS) live[p.key] = smoother.smooth(p.key, e.parts[p.key]);
-    if (phase === "RECORDING" && e.total != null) collected.push(e);
+
+    if (phase === "WAIT_BODY") {
+      if (body.ok) {
+        if (!bodySince) bodySince = now;
+        if (now - bodySince >= BODY_STEADY_MS) beginRecording(f);
+      } else bodySince = 0;
+      if (phase === "WAIT_BODY" && now - waitStart > WAIT_BODY_MS) {
+        stopMeasuring(false);
+        toast(`몸 전체가 인식되지 않았어요. 빠진 부분: ${body.missing.join(", ")}`);
+      }
+    } else if (phase === "RECORDING" && session) {
+      status = session.push(f.skeleton, e, now);
+      if (status.reps > shownReps) { shownReps = status.reps; flashRep(status.lastRep); }
+      if (status.done) finishMeasuring();
+    }
+
     drawOverlay();
-    const now = performance.now();
     if (now - lastUi > UI_INTERVAL_MS) {
       lastUi = now;
       renderLive(live);
+      renderStatus();
       renderFeedback();
     }
   }
 
+  // ---------- 그리기 ----------
   function drawOverlay() {
     const { ctx, w, h } = fitCanvas(canvas);
     const f = frame;
@@ -179,17 +237,70 @@ export function CameraScreen(root, ex, nav) {
     const scale = Math.max(w / f.imageWidth, h / f.imageHeight);
     const ox = (w - f.imageWidth * scale) / 2;
     const oy = (h - f.imageHeight * scale) / 2;
-    const user = {};
-    for (const [j, p] of Object.entries(f.skeleton)) {
-      if (p.conf < MIN_CONF) continue;
+    const toScreen = (p) => {
       const x = p.x * scale + ox;
-      user[j] = { x: useFront ? w - x : x, y: p.y * scale + oy };
-    }
+      return { x: useFront ? w - x : x, y: p.y * scale + oy };
+    };
+    const user = {};
+    for (const [j, p] of Object.entries(f.skeleton)) if (p.conf >= MIN_CONF) user[j] = toScreen(p);
+
+    if (phase === "RECORDING" && guide) drawGuides(ctx, toScreen, scale);
     const ref = RefAligner.align(template, user);
-    if (ref) drawSkeleton(ctx, ref, 7, () => "rgba(255,255,255,0.45)");
+    if (ref) drawSkeleton(ctx, ref, 7, () => (phase === "RECORDING" ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.45)"));
     drawSkeleton(ctx, user, 3.5, partColors(ev), "#FFFFFF");
   }
 
+  function drawGuides(ctx, toScreen, scale) {
+    const g = guide;
+    const live = status?.tracks || [];
+    ctx.save();
+    ctx.setLineDash([10, 8]);
+
+    // 위치 테두리
+    const outFrame = status && !status.frame.ok;
+    const a = toScreen({ x: g.box.x1, y: g.box.y1 }), b = toScreen({ x: g.box.x2, y: g.box.y2 });
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = outFrame ? OUT : "rgba(255,255,255,0.7)";
+    ctx.strokeRect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+
+    // 동작 경로
+    g.tracks.forEach((t, i) => {
+      const r = live[i];
+      const bad = r && r.dev != null && !r.ok;
+      const tolPx = t.tol * g.torso * scale;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = bad ? OUT : GUIDE;
+      ctx.fillStyle = bad ? OUT_FILL : GUIDE_FILL;
+      if (t.type === "vertical") {
+        const top = toScreen({ x: t.x0, y: g.box.y1 }), bot = toScreen({ x: t.x0, y: g.box.y2 });
+        ctx.fillRect(top.x - tolPx, top.y, tolPx * 2, bot.y - top.y);
+        ctx.beginPath(); ctx.moveTo(top.x, top.y); ctx.lineTo(bot.x, bot.y); ctx.stroke();
+      } else if (t.type === "anchor") {
+        const c = toScreen(t.p0);
+        ctx.beginPath(); ctx.arc(c.x, c.y, Math.max(tolPx, 8), 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      } else if (r?.line) {
+        const p1 = toScreen(r.line.a), p2 = toScreen(r.line.b);
+        ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+      }
+    });
+
+    // 지나온 자취 (초록 = 기준선 안, 빨강 = 벗어남)
+    ctx.setLineDash([]);
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    const trail = session?.trail || [];
+    for (let k = 1; k < trail.length; k++) {
+      const p = trail[k - 1], q = trail[k];
+      if (p.i !== q.i) continue;
+      const s1 = toScreen(p), s2 = toScreen(q);
+      ctx.strokeStyle = q.ok ? Good : Bad;
+      ctx.globalAlpha = 0.35 + 0.65 * (k / trail.length);
+      ctx.beginPath(); ctx.moveTo(s1.x, s1.y); ctx.lineTo(s2.x, s2.y); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ---------- 글자 영역 ----------
   function renderLive(live) {
     const total = live.total ?? null;
     liveEl.innerHTML =
@@ -200,10 +311,53 @@ export function CameraScreen(root, ex, nav) {
       }).join("");
   }
 
+  function renderStatus() {
+    if (phase === "RECORDING" && status) {
+      const head = status.mode === "hold"
+        ? `<b>버티기 ${status.remainingSec}초</b> 남음`
+        : `<b>${status.reps} / ${status.target}회</b>`;
+      const bar = status.mode === "hold" ? 1 - status.remainingSec / motion.seconds : status.progress;
+      statusEl.innerHTML = `<div class="rec-chip"><span class="rec-dot"></span>${head}
+        <div class="rec-bar"><div style="width:${Math.round(Math.max(0, Math.min(1, bar)) * 100)}%"></div></div></div>`;
+      return;
+    }
+    if (!frame) { statusEl.innerHTML = ""; return; }
+    statusEl.innerHTML = body?.ok
+      ? `<div class="body-chip ok">✓ 몸 전체 인식됨</div>`
+      : `<div class="body-chip">몸 전체가 보이게 서 주세요 · 안 보임: ${esc(body?.missing.join(", ") || "")}</div>`;
+  }
+
   function renderFeedback() {
+    let html = "";
+    if (phase === "WAIT_BODY") {
+      html = `<div>몸 전체(머리~발목)가 화면에 들어오면 기준선을 고정하고 측정을 시작해요.</div>`;
+      if (body && !body.ok) html += `<div class="fb-issue">안 보이는 부분: ${esc(body.missing.join(", "))} → 카메라에서 조금 더 떨어지세요.</div>`;
+      feedbackEl.innerHTML = html;
+      return;
+    }
+    if (phase === "RECORDING" && status) {
+      const warns = [];
+      if (!status.frame.ok) {
+        warns.push(status.frame.reason === "view"
+          ? ["몸 일부가 화면 밖으로 나갔어요", "카메라에서 조금 더 떨어지세요."]
+          : ["위치 테두리를 벗어났어요", "처음 선 자리로 돌아와 제자리에서 동작하세요."]);
+      }
+      for (const r of status.tracks) {
+        if (r.dev != null && !r.ok) warns.push([`${r.track.label}: ${r.dir}${r.track.type === "inline" ? "" : "으로 벗어났어요"}`, r.track.advice]);
+      }
+      if (warns.length) {
+        html = warns.slice(0, 2).map(([w, a]) => `<div class="fb-issue">⚠ ${esc(w)} (감점)</div><div>→ ${esc(a)}</div>`).join("");
+      } else if (guide.tracks.length) {
+        html = `<div class="fb-good">기준선 안에서 움직이고 있어요 👍</div>`;
+      }
+      const issue = ev?.issues?.[0];
+      if (issue && warns.length < 2) html += `<div class="fb-issue">⚠ ${esc(issue.issue)}</div><div>→ ${esc(issue.advice)}</div>`;
+      if (!html) html = `<div class="fb-good">좋아요! 기준 자세와 잘 맞아요.</div>`;
+      feedbackEl.innerHTML = html;
+      return;
+    }
     const issues = (ev?.issues || []).slice(0, 2);
     const hidden = ev?.notVisible?.length || 0;
-    let html;
     if (!frame || ev?.total == null) html = `<div>사람을 찾는 중… 몸 전체가 보이게 서 주세요.</div>`;
     else if (!issues.length) html = `<div class="fb-good">좋아요! 기준 자세와 잘 맞아요.</div>`;
     else html = issues.map((r) => `<div class="fb-issue">⚠ ${esc(r.issue)}</div><div>→ ${esc(r.advice)}</div>`).join("");
@@ -211,37 +365,73 @@ export function CameraScreen(root, ex, nav) {
     feedbackEl.innerHTML = html;
   }
 
-  // ---------- 측정: 3초 카운트다운 → 5초 기록 → 가장 좋은 순간을 결과로 ----------
+  function flashRep(rep) {
+    if (!rep) return;
+    const ded = rep.deductions.reduce((a, d) => a + d.amount, 0);
+    flashEl.innerHTML = `<span style="background:${scoreColor(rep.score)}">✓ ${rep.index}회 · ${rep.score ?? "–"}점${ded ? ` (감점 -${ded})` : ""}</span>`;
+    flashEl.classList.add("show");
+    later(() => flashEl.classList.remove("show"), 1400);
+  }
+
+  // ---------- 측정: 카운트다운 → 전신 인식 → 기준선 고정 → 반복 측정 ----------
   function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
 
   function startCountdown() {
     phase = "COUNTDOWN";
     updateStartButton();
     [3, 2, 1].forEach((n, i) => later(() => showCenter(`<div class="countdown">${n}</div>`), i * 1000));
-    later(startRecording, 3000);
+    later(() => {
+      showCenter("");
+      phase = "WAIT_BODY";
+      waitStart = performance.now();
+      bodySince = 0;
+      updateStartButton();
+    }, 3000);
   }
 
-  function startRecording() {
-    collected = [];
+  function beginRecording(f) {
+    guide = calibrate(template, motion, f.skeleton, f.imageWidth, f.imageHeight);
+    if (!guide) return;
+    session = new MeasureSession(template, motion, guide, { reps: repTarget });
+    shownReps = 0;
+    status = null;
     phase = "RECORDING";
-    showCenter(`<div class="recording" style="color:${Bad}">● 측정 중 – 기준 자세를 유지하세요</div>`);
-    later(finishRecording, RECORD_MS);
+    updateStartButton();
+    flashEl.innerHTML = `<span style="background:#1F6F5C">기준선 고정 · 측정 시작!</span>`;
+    flashEl.classList.add("show");
+    later(() => flashEl.classList.remove("show"), 1200);
+    if (navigator.userActivation?.hasBeenActive !== false) navigator.vibrate?.(80);
   }
 
-  function finishRecording() {
-    const frames = collected;
-    collected = [];
-    phase = "IDLE";
-    showCenter("");
-    updateStartButton();
-    if (!frames.length) {
-      toast("몸이 인식되지 않았어요. 몸 전체가 화면에 들어오게 해 주세요.");
+  function finishMeasuring() {
+    const res = session?.result(ex.id);
+    resetPhase();
+    if (!res) {
+      toast(motion.mode === "hold"
+        ? "자세가 인식되지 않았어요. 몸 전체가 화면에 들어오게 해 주세요."
+        : "동작이 감지되지 않았어요. 안내된 방향으로 서서 끝까지 내려갔다 올라와 주세요.");
       return;
     }
-    const best = frames.reduce((b, x) => (x.total > b.total ? x : b));
-    const averageTotal = Math.round(frames.reduce((a, x) => a + x.total, 0) / frames.length);
-    SessionStore.last = { exerciseId: ex.id, best, averageTotal, frames: frames.length };
+    SessionStore.last = res;
     nav.go(`#/result/${ex.id}`, { replace: true });
+  }
+
+  /** 측정 멈추기. keepResult = 이미 센 회차가 있으면 결과로 보여 주기 */
+  function stopMeasuring(keepResult) {
+    if (phase === "RECORDING" && keepResult && session?.reps.length) { finishMeasuring(); return; }
+    resetPhase();
+  }
+
+  function resetPhase() {
+    timers.forEach(clearTimeout);
+    timers = [];
+    phase = "IDLE";
+    session = null;
+    guide = null;
+    status = null;
+    showCenter("");
+    flashEl.classList.remove("show");
+    updateStartButton();
   }
 
   // ---------- 시작 ----------

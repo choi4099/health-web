@@ -147,6 +147,7 @@ svg { flex: none; }
 .bar { flex: 1; height: 10px; background: #E6E6E6; border-radius: 5px; overflow: hidden; }
 .bar > div { height: 100%; border-radius: 5px; }
 .bar-val { width: 64px; font-size: 14px; }
+.rep-ded { font-size: 12px; color: var(--bad); margin: -2px 0 4px 44px; }
 .issue { background: #fff; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 2px; font-size: 14px; margin-bottom: 6px; }
 .issue-h { font-weight: 700; font-size: 13px; }
 .detail-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -177,6 +178,26 @@ svg { flex: none; }
 .live-total b { font-size: 22px; }
 .live-part { padding: 4px 10px; background: rgba(0,0,0,.5); }
 .live-part b { font-size: 18px; }
+.cam-status { margin-top: 6px; min-height: 30px; }
+.body-chip, .rec-chip {
+  display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 5px 12px; border-radius: 16px; font-size: 13px;
+  background: rgba(224,161,0,.9); color: #1b1300;
+}
+.body-chip.ok { background: rgba(46,158,91,.9); color: #fff; }
+.rec-chip { background: rgba(0,0,0,.6); color: #fff; }
+.rec-chip b { font-size: 16px; }
+.rec-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); animation: blink 1s infinite; }
+@keyframes blink { 50% { opacity: .25; } }
+.rec-bar { width: 90px; height: 6px; border-radius: 3px; background: rgba(255,255,255,.25); overflow: hidden; }
+.rec-bar > div { height: 100%; background: #fff; transition: width .1s linear; }
+.rep-flash {
+  position: absolute; left: 0; right: 0; top: calc(150px + var(--safe-top)); text-align: center;
+  opacity: 0; transform: translateY(-6px); transition: opacity .2s, transform .2s; pointer-events: none;
+}
+.rep-flash.show { opacity: 1; transform: none; }
+.rep-flash span { display: inline-block; padding: 8px 16px; border-radius: 20px; color: #fff; font-weight: 700; font-size: 17px; box-shadow: 0 2px 10px rgba(0,0,0,.3); }
+.btn.stop { background: #fff; color: var(--bad); }
 .cam-center { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; padding: 24px; }
 .cam-center > * { pointer-events: auto; }
 .cam-msg { background: rgba(0,0,0,.7); border-radius: 12px; padding: 16px 20px; text-align: center; line-height: 1.7; max-width: 420px; }
