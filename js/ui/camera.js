@@ -26,6 +26,8 @@ const REF_STYLE = { color: "rgba(255,255,255,0.75)", glow: null, rgb: [255, 255,
 // 거리: 화면 높이 대비 몸 높이
 const DIST_NEAR = 0.9, DIST_FAR = 0.5;      // 이 범위면 '거리 좋음'
 const ZOOM_IN_BELOW = 0.6, ZOOM_STEP = 1.12, ZOOM_EVERY_MS = 450;
+const DZ_MAX = 2;                            // 화면 확대 최대 (카메라 확대 기능이 없을 때)
+const ULTRA_WIDE = /ultra|울트라|초광각|광각|0\.5/i;   // 초광각 렌즈 이름
 
 export function CameraScreen(root, ex, nav) {
   const template = ex.template;
@@ -52,6 +54,10 @@ export function CameraScreen(root, ex, nav) {
   let userImg = {}, sil = null, shape = null, distance = null;
   // 카메라 확대/축소 (지원하는 기기만: 주로 안드로이드 후면 카메라)
   let zoomCap = null, zoom = 1, autoZoom = true, zoomBusy = false, lastZoomAt = 0;
+  // 화면 배율 dz: 1 = 화면 꽉 채우기(가장자리 잘림), 1 미만 = 카메라에 찍힌 전체를 넓게 보기(줌 아웃)
+  let dz = 1, pendingWidest = true;
+  // 후면 렌즈 (초광각 등 여러 개인 기기)
+  let backCams = [], lensId = null, lensAutoTried = false;
 
   root.innerHTML = `
     <div class="cam">
@@ -71,10 +77,12 @@ export function CameraScreen(root, ex, nav) {
       <div class="rep-flash" data-el="flash"></div>
       <div class="cam-center" data-el="center"></div>
       <div class="cam-zoom" data-el="zoom" hidden>
-        <button data-zoom="in" aria-label="확대">＋</button>
+        <button data-zoom="in" aria-label="확대 (가까이)">＋</button>
         <div class="zoom-val" data-el="zoom-val">1.0×</div>
-        <button data-zoom="out" aria-label="축소">－</button>
-        <button data-zoom="auto" class="zoom-auto on" aria-pressed="true">자동<br>거리</button>
+        <button data-zoom="out" aria-label="축소 (멀리)">－</button>
+        <button data-zoom="widest" class="zoom-txt" aria-label="가장 넓게 보기">최대<br>멀리</button>
+        <button data-zoom="auto" class="zoom-txt zoom-auto on" aria-pressed="true">자동<br>거리</button>
+        <button data-zoom="lens" class="zoom-txt" data-el="lens" hidden aria-label="후면 렌즈 바꾸기">렌즈</button>
       </div>
       <div class="cam-bottom">
         <div class="feedback" data-el="feedback">카메라와 자세 인식 모델을 준비하고 있어요…</div>
@@ -117,12 +125,14 @@ export function CameraScreen(root, ex, nav) {
   };
   zoomEl.onclick = (e) => {
     const b = e.target.closest("[data-zoom]");
-    if (!b || !zoomCap) return;
+    if (!b) return;
     const k = b.dataset.zoom;
     if (k === "auto") { autoZoom = !autoZoom; renderZoom(); return; }
-    if (phase === "RECORDING") { toast("측정 중에는 확대/축소를 바꿀 수 없어요."); return; }
+    if (phase !== "IDLE") { toast("측정 중에는 확대/축소를 바꿀 수 없어요."); return; }
+    if (k === "lens") { nextLens(); return; }
     autoZoom = false;
-    applyZoom(k === "in" ? zoom * ZOOM_STEP : zoom / ZOOM_STEP);
+    if (k === "widest") { goWidest(); toast("가장 넓게 보는 중이에요"); return; }
+    if (!stepZoom(k === "in" ? 1 : -1)) toast(k === "in" ? "더 이상 확대할 수 없어요" : "가장 넓게 보는 중이에요. 더 멀리 보려면 뒤로 물러나세요");
   };
   startBtn.onclick = () => {
     if (phase === "IDLE") { if (isReady()) startCountdown(); }
@@ -159,6 +169,8 @@ export function CameraScreen(root, ex, nav) {
   }
 
   // ---------- 확대/축소 (거리 맞추기) ----------
+  // 줌 아웃(멀리 보기)은 ① 카메라 자체 축소(초광각을 지원하면 1배 미만) ② 화면 넓게 보기(잘리던 가장자리까지 표시) 순서로,
+  // 줌 인은 그 반대 순서로 적용한다. 화면 배율은 표시만 바꾸므로 인식에는 영향이 없다.
   function setupZoom() {
     const track = stream?.getVideoTracks?.()[0];
     let caps = {};
@@ -166,8 +178,54 @@ export function CameraScreen(root, ex, nav) {
     if (caps.zoom && caps.zoom.max > caps.zoom.min) {
       zoomCap = caps.zoom;
       zoom = track.getSettings?.().zoom ?? caps.zoom.min;
-    } else zoomCap = null;
+    } else { zoomCap = null; zoom = 1; }
     renderZoom();
+  }
+
+  /** 카메라 영상 크기 (인식 결과가 있으면 그 크기) */
+  function imageSize() {
+    if (frame?.imageWidth) return [frame.imageWidth, frame.imageHeight];
+    return [video.videoWidth, video.videoHeight];
+  }
+
+  /** 가장 넓게 볼 때의 화면 배율 (찍힌 영상 전체가 화면에 들어오는 배율) */
+  function dzMin() {
+    const [iw, ih] = imageSize();
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!iw || !ih || !w || !h) return 1;
+    return Math.min(w / iw, h / ih) / Math.max(w / iw, h / ih);
+  }
+
+  function applyVideoTransform() {
+    video.style.transform = `${useFront ? "scaleX(-1) " : ""}scale(${dz})`;
+  }
+
+  function setDz(v) {
+    dz = Math.min(DZ_MAX, Math.max(dzMin(), v));
+    applyVideoTransform();
+    renderZoom();
+  }
+
+  const EPS = 0.01;
+  const atWidest = () => (!zoomCap || zoom <= zoomCap.min + EPS) && dz <= dzMin() + EPS;
+
+  /** 한 단계 확대(+1)/축소(-1). 바뀌었으면 true */
+  function stepZoom(dir, auto = false) {
+    if (dir < 0) {
+      if (zoomCap && zoom > zoomCap.min + EPS) { applyZoom(zoom / ZOOM_STEP); return true; }
+      if (dz > dzMin() + EPS) { setDz(dz / ZOOM_STEP); return true; }
+      return false;
+    }
+    if (dz < 1 - EPS) { setDz(Math.min(1, dz * ZOOM_STEP)); return true; }
+    if (zoomCap && zoom < zoomCap.max - EPS) { applyZoom(zoom * ZOOM_STEP); return true; }
+    if (!auto && !zoomCap && dz < DZ_MAX - EPS) { setDz(dz * ZOOM_STEP); return true; }
+    return false;
+  }
+
+  /** 최대한 멀리 보기 */
+  function goWidest() {
+    if (zoomCap) applyZoom(zoomCap.min);
+    setDz(dzMin());
   }
 
   async function applyZoom(z) {
@@ -185,27 +243,62 @@ export function CameraScreen(root, ex, nav) {
     } catch (e) {
       console.warn("확대/축소 실패:", e);
       zoomCap = null;
+      zoom = 1;
     } finally {
       zoomBusy = false;
       renderZoom();
     }
   }
 
-  /** 몸 크기에 맞춰 자동으로 확대/축소 (측정 중에는 기준선이 어긋나지 않게 고정) */
+  /** 몸 크기에 맞춰 자동으로 확대/축소 (측정 중에는 고정) */
   function autoAdjustZoom(now) {
-    if (!zoomCap || !autoZoom || zoomBusy || phase === "RECORDING" || !distance) return;
+    if (!autoZoom || zoomBusy || phase !== "IDLE" && phase !== "COUNTDOWN" || !distance) return;
     if (now - lastZoomAt < ZOOM_EVERY_MS) return;
-    if (distance.state === "near" && zoom > zoomCap.min) { lastZoomAt = now; applyZoom(zoom / ZOOM_STEP); }
-    else if (distance.state !== "near" && distance.span < ZOOM_IN_BELOW && zoom < zoomCap.max) { lastZoomAt = now; applyZoom(zoom * ZOOM_STEP); }
+    if (distance.state === "near") { if (stepZoom(-1, true)) lastZoomAt = now; }
+    else if (distance.span < ZOOM_IN_BELOW) { if (stepZoom(1, true)) lastZoomAt = now; }
   }
 
   function renderZoom() {
-    zoomEl.hidden = !zoomCap;
-    if (!zoomCap) return;
-    zoomVal.textContent = `${zoom.toFixed(1)}×`;
+    zoomEl.hidden = !stream && !window.__healthTestFeed;
+    zoomVal.textContent = `${(zoom * dz).toFixed(1)}×`;
     const a = zoomEl.querySelector('[data-zoom="auto"]');
     a.classList.toggle("on", autoZoom);
     a.setAttribute("aria-pressed", String(autoZoom));
+    zoomEl.querySelector('[data-zoom="widest"]').classList.toggle("on", atWidest());
+    const lens = zoomEl.querySelector('[data-el="lens"]');
+    lens.hidden = useFront || backCams.length < 2;
+    if (!lens.hidden) {
+      const i = Math.max(0, backCams.findIndex((d) => d.deviceId === lensId));
+      lens.innerHTML = `렌즈<br>${i + 1}/${backCams.length}`;
+    }
+  }
+
+  // ---------- 후면 렌즈 (초광각 고르기) ----------
+  async function refreshLenses() {
+    if (useFront || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+      backCams = all.filter((d) => /back|rear|environment|후면|후방/i.test(d.label));
+      const cur = stream?.getVideoTracks?.()[0]?.getSettings?.().deviceId;
+      if (!lensId && cur) lensId = cur;
+      // 처음 후면 카메라를 켤 때 초광각 렌즈가 있으면 그것으로 (가장 넓게 보이도록)
+      if (!lensAutoTried) {
+        lensAutoTried = true;
+        const ultra = backCams.find((d) => ULTRA_WIDE.test(d.label));
+        if (ultra && ultra.deviceId !== cur) { lensId = ultra.deviceId; startCamera(); return; }
+      }
+    } catch { /* 목록을 못 받으면 렌즈 버튼 없음 */ }
+    renderZoom();
+  }
+
+  function nextLens() {
+    if (backCams.length < 2) return;
+    const i = backCams.findIndex((d) => d.deviceId === lensId);
+    const next = backCams[(i + 1) % backCams.length];
+    lensId = next.deviceId;
+    toast(`렌즈 ${(i + 1) % backCams.length + 1}/${backCams.length}${ULTRA_WIDE.test(next.label) ? " (초광각)" : ""}`);
+    pendingWidest = true;
+    startCamera();
   }
 
   async function startCamera() {
@@ -220,7 +313,11 @@ export function CameraScreen(root, ex, nav) {
       const s = await navigator.mediaDevices.getUserMedia({
         audio: false,
         // zoom: true → 확대/축소를 지원하는 카메라면 그 기능도 쓰겠다고 요청 (지원 안 하면 무시됨)
-        video: { facingMode: useFront ? "user" : "environment", width: { ideal: 1280 }, height: { ideal: 960 }, zoom: true },
+        // 4:3 비율 = 카메라 센서 전체를 쓰는 비율 (16:9 보다 위아래가 넓게 찍힘)
+        video: {
+          ...(!useFront && lensId ? { deviceId: { exact: lensId } } : { facingMode: useFront ? "user" : "environment" }),
+          width: { ideal: 1280 }, height: { ideal: 960 }, aspectRatio: { ideal: 4 / 3 }, zoom: true,
+        },
       });
       if (destroyed) { s.getTracks().forEach((t) => t.stop()); return; }
       stream = s;
@@ -229,9 +326,13 @@ export function CameraScreen(root, ex, nav) {
       flipLabel.textContent = useFront ? "전면" : "후면";
       await video.play().catch(() => {});
       setupZoom();
+      pendingWidest = true; // 처음에는 최대한 넓게(멀리) 보기
+      applyVideoTransform();
+      refreshLenses();
       if (!landmarker) showCenter(`<div class="cam-msg"><span class="spinner"></span>자세 인식 모델을 불러오는 중…<br><small>처음 한 번은 몇 초 걸려요</small></div>`);
       else showCenter("");
     } catch (e) {
+      if (!useFront && lensId && e?.name === "OverconstrainedError") { lensId = null; startCamera(); return; }
       console.error(e);
       const denied = e?.name === "NotAllowedError" || e?.name === "SecurityError";
       const missing = e?.name === "NotFoundError" || e?.name === "OverconstrainedError";
@@ -297,6 +398,8 @@ export function CameraScreen(root, ex, nav) {
     const e = evaluate(template, f.skeleton);
     frame = f; ev = e;
     body = checkFullBody(template, f.skeleton, f.imageWidth, f.imageHeight);
+    if (pendingWidest && f.imageWidth) { pendingWidest = false; goWidest(); }
+    else if (dz < dzMin() - EPS) setDz(dz); // 화면 회전 등으로 범위가 바뀌면 맞춤
     updateShape(f);
     autoAdjustZoom(now);
     const live = { total: smoother.smooth("total", e.total) };
@@ -330,7 +433,7 @@ export function CameraScreen(root, ex, nav) {
   /** 영상 → 화면 변환 (비디오는 화면을 꽉 채우도록(cover) 그려지므로 같은 비율로 맞춘다) */
   function viewOf(f) {
     const w = canvas.clientWidth, h = canvas.clientHeight;
-    const scale = Math.max(w / f.imageWidth, h / f.imageHeight);
+    const scale = Math.max(w / f.imageWidth, h / f.imageHeight) * dz;
     return { w, h, scale, ox: (w - f.imageWidth * scale) / 2, oy: (h - f.imageHeight * scale) / 2, mirror: useFront };
   }
 
@@ -363,13 +466,16 @@ export function CameraScreen(root, ex, nav) {
     const d = distance;
     if (!d) return "";
     let text, cls = d.state;
-    if (d.state === "near") text = d.cut ? "몸이 화면 밖으로 나갔어요 · 뒤로 물러나세요" : "조금 뒤로 물러나세요";
+    if (d.state === "near") {
+      text = d.cut ? "몸이 화면 밖으로 나갔어요 · 뒤로 물러나세요" : "조금 뒤로 물러나세요";
+      if (atWidest()) text += " (가장 넓게 보는 중)";
+    }
     else if (d.state === "far") text = d.span < 0.35 ? "한두 걸음 가까이 오세요" : "조금 더 가까이 오세요";
     else if (Math.abs(d.offset) > 0.22) { text = d.offset < 0 ? "화면 가운데로 → 이동" : "← 화면 가운데로 이동"; cls = "far"; }
     else text = "거리 좋아요";
     const meter = Math.round(Math.max(0, Math.min(1, d.span)) * 100);
     return `<div class="dist-chip ${cls}"><span class="dist-meter"><i style="height:${meter}%"></i></span>${esc(text)}${
-      zoomCap && autoZoom && phase !== "RECORDING" && d.state !== "ok" ? " · 자동 조절 중" : ""}</div>`;
+      autoZoom && phase === "IDLE" && d.state !== "ok" && !(d.state === "near" && atWidest()) ? " · 자동 조절 중" : ""}</div>`;
   }
 
   // ---------- 그리기 ----------

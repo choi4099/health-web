@@ -229,8 +229,9 @@ svg { flex: none; }
   color: #fff; font-size: 20px; font-weight: 700; cursor: pointer;
 }
 .cam-zoom button:active { background: rgba(255,255,255,.3); }
-.cam-zoom .zoom-auto { font-size: 10px; line-height: 1.15; font-weight: 700; height: 44px; }
-.cam-zoom .zoom-auto.on { background: #4C8DFF; }
+.cam-zoom .zoom-txt { font-size: 10px; line-height: 1.15; font-weight: 700; height: 44px; }
+.cam-zoom .zoom-txt.on { background: #4C8DFF; }
+.cam-zoom button[hidden] { display: none; }
 .zoom-val { font-size: 13px; font-weight: 700; padding: 2px 0; }
 /* 시작 버튼 + 앞/뒤 카메라 바꾸기 */
 .cam-controls { display: flex; align-items: center; gap: 12px; }

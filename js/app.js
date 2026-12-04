@@ -8,7 +8,7 @@ import {
   Good, Bad, Brand, Icons, MODEL_OPTIONS, Prefs, REP_OPTIONS, difficultyBadge, drawReferencePreview, esc, scoreColor, toast,
 } from "./ui/common.js";
 
-export const APP_VERSION = "1.2.0";
+export const APP_VERSION = "1.3.0";
 const app = document.getElementById("app");
 
 // ==================== 라우터 (주소 뒤의 #/... 로 화면 구분) ====================
