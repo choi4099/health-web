@@ -7,6 +7,7 @@ import { MeasureSession, calibrate, checkFullBody } from "../pose/session.js";
 import {
   Bad, Good, Icons, LandmarkSmoother, Prefs, RefAligner, drawSkeleton, esc, fitCanvas, partColors, scoreColor, toast,
 } from "./common.js";
+import { MaskSmoother, bodyField, contour, drawSilhouette } from "./silhouette.js";
 
 /** 측정 결과를 결과 화면으로 넘기는 저장소 */
 export const SessionStore = { last: null };
@@ -18,6 +19,13 @@ const GUIDE = "rgba(255,255,255,0.9)";
 const GUIDE_FILL = "rgba(255,255,255,0.13)";
 const OUT = "rgba(217,72,59,0.95)";
 const OUT_FILL = "rgba(217,72,59,0.18)";
+// 몸 형체 색 (파랑 = 정상, 빨강 = 기준선 벗어남)
+const BODY_OK = { color: "#4C8DFF", glow: "rgba(76,141,255,0.35)", rgb: [76, 141, 255], fill: 0.16, width: 3.5 };
+const BODY_OUT = { color: "#FF5A4E", glow: "rgba(255,90,78,0.4)", rgb: [255, 90, 78], fill: 0.2, width: 3.5 };
+const REF_STYLE = { color: "rgba(255,255,255,0.75)", glow: null, rgb: [255, 255, 255], fill: 0.1, width: 2 };
+// 거리: 화면 높이 대비 몸 높이
+const DIST_NEAR = 0.9, DIST_FAR = 0.5;      // 이 범위면 '거리 좋음'
+const ZOOM_IN_BELOW = 0.6, ZOOM_STEP = 1.12, ZOOM_EVERY_MS = 450;
 
 export function CameraScreen(root, ex, nav) {
   const template = ex.template;
@@ -40,6 +48,10 @@ export function CameraScreen(root, ex, nav) {
   let bodySince = 0, waitStart = 0, shownReps = 0;
   const smoother = new ScoreSmoother();
   const lm = new LandmarkSmoother();
+  const maskSm = new MaskSmoother();
+  let userImg = {}, sil = null, shape = null, distance = null;
+  // 카메라 확대/축소 (지원하는 기기만: 주로 안드로이드 후면 카메라)
+  let zoomCap = null, zoom = 1, autoZoom = true, zoomBusy = false, lastZoomAt = 0;
 
   root.innerHTML = `
     <div class="cam">
@@ -52,16 +64,26 @@ export function CameraScreen(root, ex, nav) {
             <div class="cam-name">${esc(ex.name)}</div>
             <div class="cam-guide">${esc(template.view.guide)} · ${esc(template.keyPosition)}</div>
           </div>
-          <button class="icon-btn light" data-act="switch" aria-label="카메라 전환">${Icons.switchCam}</button>
         </div>
         <div class="live" data-el="live"></div>
         <div class="cam-status" data-el="status"></div>
       </div>
       <div class="rep-flash" data-el="flash"></div>
       <div class="cam-center" data-el="center"></div>
+      <div class="cam-zoom" data-el="zoom" hidden>
+        <button data-zoom="in" aria-label="확대">＋</button>
+        <div class="zoom-val" data-el="zoom-val">1.0×</div>
+        <button data-zoom="out" aria-label="축소">－</button>
+        <button data-zoom="auto" class="zoom-auto on" aria-pressed="true">자동<br>거리</button>
+      </div>
       <div class="cam-bottom">
         <div class="feedback" data-el="feedback">카메라와 자세 인식 모델을 준비하고 있어요…</div>
-        <button class="btn primary big" data-act="start" disabled>준비 중…</button>
+        <div class="cam-controls">
+          <button class="btn primary big" data-act="start" disabled>준비 중…</button>
+          <button class="flip-btn" data-act="switch" aria-label="앞/뒤 카메라 바꾸기">
+            <span class="flip-ico">${Icons.flipCam}</span><span class="flip-label" data-el="flip-label">전면</span>
+          </button>
+        </div>
       </div>
     </div>`;
 
@@ -74,16 +96,33 @@ export function CameraScreen(root, ex, nav) {
   const centerEl = $('[data-el="center"]');
   const feedbackEl = $('[data-el="feedback"]');
   const startBtn = $('[data-act="start"]');
+  const switchBtn = $('[data-act="switch"]');
+  const flipLabel = $('[data-el="flip-label"]');
+  const zoomEl = $('[data-el="zoom"]');
+  const zoomVal = $('[data-el="zoom-val"]');
 
   renderLive({});
 
   $('[data-act="back"]').onclick = () => nav.back(`#/ex/${ex.id}`);
-  $('[data-act="switch"]').onclick = () => {
+  switchBtn.onclick = () => {
     if (phase !== "IDLE") return;
     useFront = !useFront;
+    switchBtn.classList.remove("spin");
+    void switchBtn.offsetWidth; // 회전 애니메이션 다시 시작
+    switchBtn.classList.add("spin");
     smoother.reset();
     lm.reset();
+    maskSm.reset();
     startCamera();
+  };
+  zoomEl.onclick = (e) => {
+    const b = e.target.closest("[data-zoom]");
+    if (!b || !zoomCap) return;
+    const k = b.dataset.zoom;
+    if (k === "auto") { autoZoom = !autoZoom; renderZoom(); return; }
+    if (phase === "RECORDING") { toast("측정 중에는 확대/축소를 바꿀 수 없어요."); return; }
+    autoZoom = false;
+    applyZoom(k === "in" ? zoom * ZOOM_STEP : zoom / ZOOM_STEP);
   };
   startBtn.onclick = () => {
     if (phase === "IDLE") { if (isReady()) startCountdown(); }
@@ -97,7 +136,9 @@ export function CameraScreen(root, ex, nav) {
       startBtn.disabled = !isReady();
       startBtn.textContent = isReady() ? `측정 시작 (${goalText})` : "준비 중…";
       startBtn.classList.remove("stop");
+      switchBtn.disabled = false;
     } else {
+      switchBtn.disabled = true;
       startBtn.disabled = false;
       startBtn.textContent = phase === "RECORDING" ? "측정 끝내기" : "취소";
       startBtn.classList.add("stop");
@@ -113,6 +154,58 @@ export function CameraScreen(root, ex, nav) {
   function stopStream() {
     if (stream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
+    zoomCap = null;
+    renderZoom();
+  }
+
+  // ---------- 확대/축소 (거리 맞추기) ----------
+  function setupZoom() {
+    const track = stream?.getVideoTracks?.()[0];
+    let caps = {};
+    try { caps = track?.getCapabilities?.() || {}; } catch { /* 지원 안 함 */ }
+    if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+      zoomCap = caps.zoom;
+      zoom = track.getSettings?.().zoom ?? caps.zoom.min;
+    } else zoomCap = null;
+    renderZoom();
+  }
+
+  async function applyZoom(z) {
+    const track = stream?.getVideoTracks?.()[0];
+    if (!zoomCap || !track || zoomBusy) return;
+    const step = zoomCap.step || 0.1;
+    z = Math.min(zoomCap.max, Math.max(zoomCap.min, Math.round(z / step) * step));
+    if (Math.abs(z - zoom) < step / 2) return;
+    zoomBusy = true;
+    try {
+      await track.applyConstraints({ advanced: [{ zoom: z }] });
+      zoom = z;
+      lm.reset();
+      maskSm.reset();
+    } catch (e) {
+      console.warn("확대/축소 실패:", e);
+      zoomCap = null;
+    } finally {
+      zoomBusy = false;
+      renderZoom();
+    }
+  }
+
+  /** 몸 크기에 맞춰 자동으로 확대/축소 (측정 중에는 기준선이 어긋나지 않게 고정) */
+  function autoAdjustZoom(now) {
+    if (!zoomCap || !autoZoom || zoomBusy || phase === "RECORDING" || !distance) return;
+    if (now - lastZoomAt < ZOOM_EVERY_MS) return;
+    if (distance.state === "near" && zoom > zoomCap.min) { lastZoomAt = now; applyZoom(zoom / ZOOM_STEP); }
+    else if (distance.state !== "near" && distance.span < ZOOM_IN_BELOW && zoom < zoomCap.max) { lastZoomAt = now; applyZoom(zoom * ZOOM_STEP); }
+  }
+
+  function renderZoom() {
+    zoomEl.hidden = !zoomCap;
+    if (!zoomCap) return;
+    zoomVal.textContent = `${zoom.toFixed(1)}×`;
+    const a = zoomEl.querySelector('[data-zoom="auto"]');
+    a.classList.toggle("on", autoZoom);
+    a.setAttribute("aria-pressed", String(autoZoom));
   }
 
   async function startCamera() {
@@ -126,13 +219,16 @@ export function CameraScreen(root, ex, nav) {
     try {
       const s = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { facingMode: useFront ? "user" : "environment", width: { ideal: 1280 }, height: { ideal: 960 } },
+        // zoom: true → 확대/축소를 지원하는 카메라면 그 기능도 쓰겠다고 요청 (지원 안 하면 무시됨)
+        video: { facingMode: useFront ? "user" : "environment", width: { ideal: 1280 }, height: { ideal: 960 }, zoom: true },
       });
       if (destroyed) { s.getTracks().forEach((t) => t.stop()); return; }
       stream = s;
       video.srcObject = s;
       video.classList.toggle("mirror", useFront);
+      flipLabel.textContent = useFront ? "전면" : "후면";
       await video.play().catch(() => {});
+      setupZoom();
       if (!landmarker) showCenter(`<div class="cam-msg"><span class="spinner"></span>자세 인식 모델을 불러오는 중…<br><small>처음 한 번은 몇 초 걸려요</small></div>`);
       else showCenter("");
     } catch (e) {
@@ -201,6 +297,8 @@ export function CameraScreen(root, ex, nav) {
     const e = evaluate(template, f.skeleton);
     frame = f; ev = e;
     body = checkFullBody(template, f.skeleton, f.imageWidth, f.imageHeight);
+    updateShape(f);
+    autoAdjustZoom(now);
     const live = { total: smoother.smooth("total", e.total) };
     for (const p of BODY_PARTS) live[p.key] = smoother.smooth(p.key, e.parts[p.key]);
 
@@ -228,15 +326,60 @@ export function CameraScreen(root, ex, nav) {
     }
   }
 
+  // ---------- 몸 형체 · 거리 ----------
+  /** 영상 → 화면 변환 (비디오는 화면을 꽉 채우도록(cover) 그려지므로 같은 비율로 맞춘다) */
+  function viewOf(f) {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const scale = Math.max(w / f.imageWidth, h / f.imageHeight);
+    return { w, h, scale, ox: (w - f.imageWidth * scale) / 2, oy: (h - f.imageHeight * scale) / 2, mirror: useFront };
+  }
+
+  function updateShape(f) {
+    userImg = {};
+    for (const [j, p] of Object.entries(f.skeleton)) if (p.conf >= MIN_CONF) userImg[j] = p;
+    if (!Object.keys(userImg).length) { maskSm.reset(); sil = null; shape = null; distance = null; return; }
+    // 실제 몸 윤곽(마스크)이 있으면 그것을, 없으면 관절로 만든 몸 모양을 쓴다
+    sil = maskSm.smooth(f.mask) || bodyField(userImg, f.imageWidth, f.imageHeight);
+    shape = sil ? contour(sil) : null;
+    distance = measureDistance(f);
+  }
+
+  /** 화면 속 몸 크기로 거리 판단: near(너무 가까움) · far(너무 멂) · ok */
+  function measureDistance(f) {
+    const box = shape?.box;
+    if (!box) return null;
+    const v = viewOf(f);
+    const top = box.y1 * v.scale + v.oy, bot = box.y2 * v.scale + v.oy;
+    const span = (bot - top) / v.h;
+    let cx = ((box.x1 + box.x2) / 2) * v.scale + v.ox;
+    if (v.mirror) cx = v.w - cx;
+    const offset = (cx - v.w / 2) / v.w; // 음수 = 화면 왼쪽에 치우침
+    const cut = top < v.h * 0.015 || bot > v.h * 0.985;
+    const state = cut || span > DIST_NEAR ? "near" : span < DIST_FAR ? "far" : "ok";
+    return { state, span, offset, cut };
+  }
+
+  function distanceChip() {
+    const d = distance;
+    if (!d) return "";
+    let text, cls = d.state;
+    if (d.state === "near") text = d.cut ? "몸이 화면 밖으로 나갔어요 · 뒤로 물러나세요" : "조금 뒤로 물러나세요";
+    else if (d.state === "far") text = d.span < 0.35 ? "한두 걸음 가까이 오세요" : "조금 더 가까이 오세요";
+    else if (Math.abs(d.offset) > 0.22) { text = d.offset < 0 ? "화면 가운데로 → 이동" : "← 화면 가운데로 이동"; cls = "far"; }
+    else text = "거리 좋아요";
+    const meter = Math.round(Math.max(0, Math.min(1, d.span)) * 100);
+    return `<div class="dist-chip ${cls}"><span class="dist-meter"><i style="height:${meter}%"></i></span>${esc(text)}${
+      zoomCap && autoZoom && phase !== "RECORDING" && d.state !== "ok" ? " · 자동 조절 중" : ""}</div>`;
+  }
+
   // ---------- 그리기 ----------
   function drawOverlay() {
     const { ctx, w, h } = fitCanvas(canvas);
     const f = frame;
     if (!f || !f.imageWidth || !f.imageHeight) return;
     // 비디오는 화면을 꽉 채우도록(cover) 그려지므로 같은 비율로 좌표를 맞춘다
-    const scale = Math.max(w / f.imageWidth, h / f.imageHeight);
-    const ox = (w - f.imageWidth * scale) / 2;
-    const oy = (h - f.imageHeight * scale) / 2;
+    const view = viewOf(f);
+    const { scale, ox, oy } = view;
     const toScreen = (p) => {
       const x = p.x * scale + ox;
       return { x: useFront ? w - x : x, y: p.y * scale + oy };
@@ -245,9 +388,26 @@ export function CameraScreen(root, ex, nav) {
     for (const [j, p] of Object.entries(f.skeleton)) if (p.conf >= MIN_CONF) user[j] = toScreen(p);
 
     if (phase === "RECORDING" && guide) drawGuides(ctx, toScreen, scale);
-    const ref = RefAligner.align(template, user);
-    if (ref) drawSkeleton(ctx, ref, 7, () => (phase === "RECORDING" ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.45)"));
-    drawSkeleton(ctx, user, 3.5, partColors(ev), "#FFFFFF");
+
+    // 기준 자세 형체 (흰색): 사람 위치·크기에 맞춰 겹쳐 보여 줌
+    const ref = RefAligner.align(template, userImg);
+    if (ref) {
+      const rf = bodyField(ref, f.imageWidth, f.imageHeight, 80);
+      if (rf) {
+        ctx.globalAlpha = phase === "RECORDING" ? 0.45 : 0.85;
+        drawSilhouette(ctx, rf, contour(rf), view, REF_STYLE);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // 사용자 형체 (파랑, 기준선을 벗어나면 빨강) + 관절 위치(부위 점수 색)
+    if (sil && shape) {
+      const out = phase === "RECORDING" && status && (!status.frame.ok || status.tracks.some((r) => r.dev != null && !r.ok));
+      drawSilhouette(ctx, sil, shape, view, out ? BODY_OUT : BODY_OK);
+    }
+    ctx.globalAlpha = 0.85;
+    drawSkeleton(ctx, user, 2, partColors(ev), "rgba(255,255,255,0.9)");
+    ctx.globalAlpha = 1;
   }
 
   function drawGuides(ctx, toScreen, scale) {
@@ -322,9 +482,9 @@ export function CameraScreen(root, ex, nav) {
       return;
     }
     if (!frame) { statusEl.innerHTML = ""; return; }
-    statusEl.innerHTML = body?.ok
+    statusEl.innerHTML = (body?.ok
       ? `<div class="body-chip ok">✓ 몸 전체 인식됨</div>`
-      : `<div class="body-chip">몸 전체가 보이게 서 주세요 · 안 보임: ${esc(body?.missing.join(", ") || "")}</div>`;
+      : `<div class="body-chip">몸 전체가 보이게 서 주세요 · 안 보임: ${esc(body?.missing.join(", ") || "")}</div>`) + distanceChip();
   }
 
   function renderFeedback() {

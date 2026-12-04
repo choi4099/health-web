@@ -178,7 +178,7 @@ svg { flex: none; }
 .live-total b { font-size: 22px; }
 .live-part { padding: 4px 10px; background: rgba(0,0,0,.5); }
 .live-part b { font-size: 18px; }
-.cam-status { margin-top: 6px; min-height: 30px; }
+.cam-status { margin-top: 6px; min-height: 30px; display: flex; flex-wrap: wrap; gap: 6px; }
 .body-chip, .rec-chip {
   display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 5px 12px; border-radius: 16px; font-size: 13px;
@@ -207,6 +207,46 @@ svg { flex: none; }
 .cam-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 12px calc(12px + var(--safe-bottom)); display: flex; flex-direction: column; gap: 10px; max-width: 720px; margin: 0 auto; }
 .feedback { background: rgba(0,0,0,.55); border-radius: 12px; padding: 12px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; min-height: 48px; }
 .fb-good { color: var(--good); font-weight: 700; filter: brightness(1.3); }
+/* 거리 안내 */
+.dist-chip {
+  display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px 5px 8px; border-radius: 16px;
+  font-size: 13px; background: rgba(46,158,91,.9); color: #fff;
+}
+.dist-chip.near, .dist-chip.far { background: rgba(76,141,255,.92); }
+.dist-chip.near { animation: nudge 1.2s ease-in-out infinite; }
+@keyframes nudge { 50% { transform: translateY(-2px); } }
+.dist-meter { position: relative; width: 6px; height: 18px; border-radius: 3px; background: rgba(255,255,255,.3); overflow: hidden; }
+.dist-meter i { position: absolute; left: 0; right: 0; bottom: 0; background: #fff; border-radius: 3px; }
+/* 확대/축소 */
+.cam-zoom {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px;
+  background: rgba(0,0,0,.45); border-radius: 26px; backdrop-filter: blur(6px);
+}
+.cam-zoom[hidden] { display: none; }
+.cam-zoom button {
+  width: 40px; height: 40px; border-radius: 50%; border: 0; background: rgba(255,255,255,.14);
+  color: #fff; font-size: 20px; font-weight: 700; cursor: pointer;
+}
+.cam-zoom button:active { background: rgba(255,255,255,.3); }
+.cam-zoom .zoom-auto { font-size: 10px; line-height: 1.15; font-weight: 700; height: 44px; }
+.cam-zoom .zoom-auto.on { background: #4C8DFF; }
+.zoom-val { font-size: 13px; font-weight: 700; padding: 2px 0; }
+/* 시작 버튼 + 앞/뒤 카메라 바꾸기 */
+.cam-controls { display: flex; align-items: center; gap: 12px; }
+.cam-controls .btn.big { flex: 1; }
+.flip-btn {
+  flex: none; width: 64px; height: 64px; border-radius: 50%; border: 2px solid rgba(255,255,255,.85);
+  background: rgba(255,255,255,.16); color: #fff; cursor: pointer; backdrop-filter: blur(6px);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; padding: 0;
+}
+.flip-btn:active { background: rgba(255,255,255,.32); }
+.flip-btn:disabled { opacity: .35; cursor: default; }
+.flip-btn:focus-visible { outline: 3px solid #8fd0bd; outline-offset: 2px; }
+.flip-ico { display: grid; place-items: center; }
+.flip-btn.spin .flip-ico { animation: flip-spin .5s ease; }
+@keyframes flip-spin { from { transform: rotate(-180deg); } to { transform: none; } }
+.flip-label { font-size: 10px; font-weight: 700; letter-spacing: .5px; }
 .fb-issue { color: var(--warn); font-size: 13px; }
 .fb-hidden { color: #ccc; font-size: 12px; }
 .spinner { display: inline-block; width: 18px; height: 18px; margin-right: 8px; vertical-align: -3px; border: 3px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%; animation: spin 1s linear infinite; }
