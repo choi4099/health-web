@@ -71,6 +71,7 @@ export function CameraScreen(root, ex, nav) {
   let backCams = [], lensId = null, lensAutoTried = false;
   // 가장 넓은 렌즈 찾기: 렌즈마다 몸통 크기를 재서 비교 (작게 찍힐수록 넓은 렌즈)
   let lensInfo = loadLensInfo(), defaultBackId = null, scanning = false, scanTried = false, scanSampler = null, personSince = 0;
+  let scanNote = "아직 안 함", lastCamError = "";
 
   root.innerHTML = `
     <div class="cam">
@@ -92,7 +93,7 @@ export function CameraScreen(root, ex, nav) {
       <div class="cam-center" data-el="center"></div>
       <div class="cam-zoom" data-el="zoom" hidden>
         <button data-zoom="in" aria-label="확대 (가까이)">＋</button>
-        <div class="zoom-val" data-el="zoom-val">1.0×</div>
+        <button class="zoom-val" data-zoom="info" aria-label="카메라 정보 보기"><span data-el="zoom-val">1.0×</span><small>정보</small></button>
         <button data-zoom="out" aria-label="축소 (멀리)">－</button>
         <button data-zoom="widest" class="zoom-txt" aria-label="가장 넓게 보기">최대<br>멀리</button>
         <button data-zoom="auto" class="zoom-txt zoom-auto on" aria-pressed="true">자동<br>거리</button>
@@ -144,6 +145,7 @@ export function CameraScreen(root, ex, nav) {
     if (!b) return;
     const k = b.dataset.zoom;
     if (k === "auto") { autoZoom = !autoZoom; renderZoom(); return; }
+    if (k === "info") { showCameraInfo(); return; }
     if (phase !== "IDLE") { toast("측정 중에는 확대/축소를 바꿀 수 없어요."); return; }
     if (scanning) { toast("렌즈를 찾는 중이에요. 잠시만 기다려 주세요."); return; }
     if (k === "lens") {
@@ -239,6 +241,8 @@ export function CameraScreen(root, ex, nav) {
     renderZoom();
   }
 
+  /** 자동 확대가 더 할 수 있는지 (화면 배율이 1 미만이거나 카메라 자체 확대 여유가 있음) */
+  const canZoomIn = () => dz < 1 - EPS || (!!zoomCap && zoom < zoomCap.max - EPS);
   const lensAtWidest = () => (!zoomCap || zoom <= zoomCap.min + EPS) && dz <= dzMin() + EPS;
   const atWidest = () => lensAtWidest() && !widerLens();
 
@@ -402,8 +406,9 @@ export function CameraScreen(root, ex, nav) {
   async function scanLenses() {
     if (scanning || useFront || phase !== "IDLE") return;
     const cams = backCams.filter((d) => !TELE.test(d.label));
-    if (cams.length < 2) return;
+    if (cams.length < 2) { scanNote = `후면 렌즈가 ${backCams.length}개만 보여서 비교할 수 없음`; return; }
     scanning = true;
+    scanNote = "찾는 중…";
     scanTried = true;
     updateStartButton();
     renderZoom();
@@ -440,18 +445,60 @@ export function CameraScreen(root, ex, nav) {
       saveLensInfo(lensInfo);
       let best = ref;
       for (const id of Object.keys(lensInfo.lenses)) if (lensWidest(id) < lensWidest(best)) best = id;
+      scanNote = `성공 · 가장 넓은 렌즈 ${lensWidest(best).toFixed(2)}×`;
       showCenter("");
       lensId = null;
       switchLens(best);
     } else {
       showCenter("");
+      const ok = Object.keys(results).length;
+      scanNote = `실패 · ${cams.length}개 중 ${ok}개 렌즈에서만 몸을 잼${lastCamError ? ` (오류: ${lastCamError})` : ""}`;
       toast("렌즈를 비교하지 못했어요. 몸 전체가 보이게 서서 '넓은 렌즈' 버튼을 눌러 주세요.");
       switchLens(ref);
     }
     updateStartButton();
   }
 
-  async function startCamera(opts = {}) {
+  /** 카메라 정보 (줌 아웃이 안 될 때 원인 확인용) */
+  async function showCameraInfo() {
+    let model = "";
+    try { model = (await navigator.userAgentData?.getHighEntropyValues?.(["model", "platformVersion"]))?.model || ""; } catch { /* 없음 */ }
+    const ua = navigator.userAgent;
+    const browser = (ua.match(/SamsungBrowser\/[\d.]+/) || ua.match(/(CriOS|Chrome)\/[\d]+/) || ua.match(/Version\/[\d.]+.*Safari/) || [""])[0];
+    let all = [];
+    try { all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput"); } catch { /* 없음 */ }
+    const cur = stream?.getVideoTracks?.()[0];
+    const curId = cur?.getSettings?.().deviceId;
+    const rows = all.map((d, i) => {
+      const f = lensWidest(d.deviceId);
+      return `<li${d.deviceId === curId ? ' class="cur"' : ""}>${esc(d.label || `카메라 ${i + 1}`)}${f != null ? ` · <b>${f.toFixed(2)}×</b>` : ""}${d.deviceId === curId ? " ← 지금" : ""}</li>`;
+    }).join("");
+    const zc = zoomCap ? `${(+zoomCap.min).toFixed(2)} ~ ${(+zoomCap.max).toFixed(1)}배 (지금 ${zoom.toFixed(2)})` : "지원 안 함";
+    showCenter(`<div class="cam-msg cam-info">
+      <b>카메라 정보</b>
+      <div>기기: ${esc(model || "알 수 없음")} · ${esc(browser)}</div>
+      <div>지금 카메라: ${useFront ? "전면" : "후면"} · 영상 ${video.videoWidth}×${video.videoHeight} · 표시 ${displayZoom().toFixed(2)}×</div>
+      <div>카메라 자체 확대/축소: ${esc(zc)}</div>
+      <div>브라우저가 보여 주는 카메라 (${all.length}개, 후면 ${backCams.length}개):</div>
+      <ul>${rows || "<li>목록 없음</li>"}</ul>
+      <div>넓은 렌즈 찾기: ${esc(scanNote)}</div>
+      ${!useFront && backCams.length < 2 ? `<div class="warn">이 휴대폰 브라우저는 후면 렌즈를 1개만 열어 줘서 초광각(0.5×)을 쓸 수 없어요.</div>` : ""}
+      <div class="row-btns">
+        ${!useFront && backCams.length > 1 ? `<button class="btn primary" data-act="rescan">넓은 렌즈 다시 찾기</button>` : ""}
+        <button class="btn" data-act="close-info">닫기</button>
+      </div>
+    </div>`);
+    centerEl.querySelector('[data-act="close-info"]').onclick = () => showCenter("");
+    const rs = centerEl.querySelector('[data-act="rescan"]');
+    if (rs) rs.onclick = () => {
+      showCenter("");
+      lensInfo = null;
+      try { localStorage.removeItem(LENS_KEY); } catch { /* 무시 */ }
+      scanLenses();
+    };
+  }
+
+  async function startCamera(opts = {}, attempt = 0) {
     stopStream();
     updateStartButton();
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -486,6 +533,12 @@ export function CameraScreen(root, ex, nav) {
       if (!landmarker) showCenter(`<div class="cam-msg"><span class="spinner"></span>자세 인식 모델을 불러오는 중…<br><small>처음 한 번은 몇 초 걸려요</small></div>`);
       else showCenter("");
     } catch (e) {
+      lastCamError = `${e?.name || ""} ${e?.message || ""}`.trim().slice(0, 80);
+      // 렌즈를 바꿀 때 이전 카메라가 아직 다 꺼지지 않아 '카메라를 열 수 없음'이 나는 기기가 있음 → 잠시 뒤 다시 시도
+      if (!destroyed && attempt < 3 && ["NotReadableError", "AbortError", "TrackStartError"].includes(e?.name)) {
+        await new Promise((r) => setTimeout(r, 400 + attempt * 400));
+        return startCamera(opts, attempt + 1);
+      }
       if (!useFront && lensId && e?.name === "OverconstrainedError") { lensId = null; return startCamera(opts); }
       console.error(e);
       const denied = e?.name === "NotAllowedError" || e?.name === "SecurityError";
@@ -636,7 +689,7 @@ export function CameraScreen(root, ex, nav) {
     else text = "거리 좋아요";
     const meter = Math.round(Math.max(0, Math.min(1, d.span)) * 100);
     return `<div class="dist-chip ${cls}"><span class="dist-meter"><i style="height:${meter}%"></i></span>${esc(text)}${
-      autoZoom && phase === "IDLE" && d.state !== "ok" && !(d.state === "near" && atWidest()) ? " · 자동 조절 중" : ""}</div>`;
+      autoZoom && phase === "IDLE" && (d.state === "near" ? !atWidest() : d.state === "far" && canZoomIn()) ? " · 자동 조절 중" : ""}</div>`;
   }
 
   // ---------- 그리기 ----------

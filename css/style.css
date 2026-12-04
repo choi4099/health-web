@@ -252,7 +252,19 @@ body.dark-screen { position: fixed; inset: 0; overscroll-behavior: none; }
 .cam-zoom .zoom-txt { font-size: 10px; line-height: 1.15; font-weight: 700; height: 44px; }
 .cam-zoom .zoom-txt.on { background: #4C8DFF; }
 .cam-zoom button[hidden] { display: none; }
-.zoom-val { font-size: 13px; font-weight: 700; padding: 2px 0; }
+.cam-zoom .zoom-val {
+  width: 44px; height: 44px; border-radius: 12px; background: transparent; font-size: 13px; font-weight: 700;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; padding: 0;
+}
+.cam-zoom .zoom-val small { font-size: 9px; font-weight: 400; opacity: .75; }
+.cam-center:has(.cam-info) { z-index: 6; background: rgba(0,0,0,.35); }
+.cam-info { text-align: left; font-size: 13px; line-height: 1.55; max-height: 70dvh; overflow: auto; touch-action: pan-y; }
+.cam-info > b { display: block; font-size: 15px; margin-bottom: 4px; }
+.cam-info ul { margin: 2px 0 6px; padding-left: 18px; }
+.cam-info li.cur { color: #9cc3ff; }
+.cam-info .warn { color: var(--warn); margin-top: 4px; }
+.cam-info .row-btns { display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end; }
+.cam-info .row-btns .btn { margin-top: 0; }
 /* 시작 버튼 + 앞/뒤 카메라 바꾸기 */
 .cam-controls { display: flex; align-items: center; gap: 12px; }
 .cam-controls .btn.big { flex: 1; }
