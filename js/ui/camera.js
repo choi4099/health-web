@@ -27,7 +27,17 @@ const REF_STYLE = { color: "rgba(255,255,255,0.75)", glow: null, rgb: [255, 255,
 const DIST_NEAR = 0.9, DIST_FAR = 0.5;      // 이 범위면 '거리 좋음'
 const ZOOM_IN_BELOW = 0.6, ZOOM_STEP = 1.12, ZOOM_EVERY_MS = 450;
 const DZ_MAX = 2;                            // 화면 확대 최대 (카메라 확대 기능이 없을 때)
-const ULTRA_WIDE = /ultra|울트라|초광각|광각|0\.5/i;   // 초광각 렌즈 이름
+const ULTRA_WIDE = /ultra|울트라|초광각/i;   // 초광각 렌즈 이름
+const TELE = /tele|망원/i;                   // 망원 렌즈 (넓은 렌즈 찾기에서 제외)
+const LENS_KEY = "health.lens";              // 렌즈별 화각 비교 결과 저장
+
+/** 저장된 렌즈 비교 결과: { ref: 기준(1배) 렌즈 id, lenses: { id: { factor, zoomAt, zoomMin } } } */
+function loadLensInfo() {
+  try { return JSON.parse(localStorage.getItem(LENS_KEY)) || null; } catch { return null; }
+}
+function saveLensInfo(v) {
+  try { localStorage.setItem(LENS_KEY, JSON.stringify(v)); } catch { /* 저장 불가 무시 */ }
+}
 
 export function CameraScreen(root, ex, nav) {
   const template = ex.template;
@@ -59,6 +69,8 @@ export function CameraScreen(root, ex, nav) {
   const EPS = 0.01;
   // 후면 렌즈 (초광각 등 여러 개인 기기)
   let backCams = [], lensId = null, lensAutoTried = false;
+  // 가장 넓은 렌즈 찾기: 렌즈마다 몸통 크기를 재서 비교 (작게 찍힐수록 넓은 렌즈)
+  let lensInfo = loadLensInfo(), defaultBackId = null, scanning = false, scanTried = false, scanSampler = null, personSince = 0;
 
   root.innerHTML = `
     <div class="cam">
@@ -84,7 +96,7 @@ export function CameraScreen(root, ex, nav) {
         <button data-zoom="out" aria-label="축소 (멀리)">－</button>
         <button data-zoom="widest" class="zoom-txt" aria-label="가장 넓게 보기">최대<br>멀리</button>
         <button data-zoom="auto" class="zoom-txt zoom-auto on" aria-pressed="true">자동<br>거리</button>
-        <button data-zoom="lens" class="zoom-txt" data-el="lens" hidden aria-label="후면 렌즈 바꾸기">렌즈</button>
+        <button data-zoom="lens" class="zoom-txt" data-el="lens" hidden aria-label="후면 렌즈 바꾸기 / 넓은 렌즈 찾기">렌즈</button>
       </div>
       <div class="cam-bottom">
         <div class="feedback" data-el="feedback">카메라와 자세 인식 모델을 준비하고 있어요…</div>
@@ -118,6 +130,7 @@ export function CameraScreen(root, ex, nav) {
   switchBtn.onclick = () => {
     if (phase !== "IDLE") return;
     useFront = !useFront;
+    lensAutoTried = false;
     switchBtn.classList.remove("spin");
     void switchBtn.offsetWidth; // 회전 애니메이션 다시 시작
     switchBtn.classList.add("spin");
@@ -132,10 +145,18 @@ export function CameraScreen(root, ex, nav) {
     const k = b.dataset.zoom;
     if (k === "auto") { autoZoom = !autoZoom; renderZoom(); return; }
     if (phase !== "IDLE") { toast("측정 중에는 확대/축소를 바꿀 수 없어요."); return; }
-    if (k === "lens") { nextLens(); return; }
+    if (scanning) { toast("렌즈를 찾는 중이에요. 잠시만 기다려 주세요."); return; }
+    if (k === "lens") {
+      if (!lensInfoFits()) scanLenses();
+      else { autoZoom = false; nextLens(); } // 직접 고른 렌즈는 자동 조절로 다시 바뀌지 않게
+      return;
+    }
     autoZoom = false;
-    if (k === "widest") { goWidest(); toast("가장 넓게 보는 중이에요"); return; }
-    if (!stepZoom(k === "in" ? 1 : -1)) toast(k === "in" ? "더 이상 확대할 수 없어요" : "가장 넓게 보는 중이에요. 더 멀리 보려면 뒤로 물러나세요");
+    if (k === "widest") {
+      if (!goWidest(true)) toast(`가장 넓게 보는 중이에요 (${displayZoom().toFixed(1)}×)`);
+      return;
+    }
+    if (!stepZoom(k === "in" ? 1 : -1, false)) toast(k === "in" ? "더 이상 확대할 수 없어요" : widestHint());
   };
   startBtn.onclick = () => {
     if (phase === "IDLE") { if (isReady()) startCountdown(); }
@@ -146,10 +167,10 @@ export function CameraScreen(root, ex, nav) {
 
   function updateStartButton() {
     if (phase === "IDLE") {
-      startBtn.disabled = !isReady();
-      startBtn.textContent = isReady() ? `측정 시작 (${goalText})` : "준비 중…";
+      startBtn.disabled = !isReady() || scanning;
+      startBtn.textContent = scanning ? "넓은 렌즈 찾는 중…" : isReady() ? `측정 시작 (${goalText})` : "준비 중…";
       startBtn.classList.remove("stop");
-      switchBtn.disabled = false;
+      switchBtn.disabled = scanning;
     } else {
       switchBtn.disabled = true;
       startBtn.disabled = false;
@@ -218,13 +239,47 @@ export function CameraScreen(root, ex, nav) {
     renderZoom();
   }
 
-  const atWidest = () => (!zoomCap || zoom <= zoomCap.min + EPS) && dz <= dzMin() + EPS;
+  const lensAtWidest = () => (!zoomCap || zoom <= zoomCap.min + EPS) && dz <= dzMin() + EPS;
+  const atWidest = () => lensAtWidest() && !widerLens();
 
-  /** 한 단계 확대(+1)/축소(-1). 바뀌었으면 true */
+  /** 지금 렌즈보다 넓게 찍히는 렌즈 (비교 결과가 있을 때만) */
+  function widerLens() {
+    if (useFront || !lensInfoFits()) return null;
+    const cur = lensWidest(lensId);
+    let best = null;
+    for (const d of backCams) {
+      const v = lensWidest(d.deviceId);
+      if (v != null && v < cur - 0.05 && (!best || v < lensWidest(best.deviceId))) best = d;
+    }
+    return best;
+  }
+  /** 렌즈를 가장 넓게 했을 때의 배율 (기준 렌즈 1배 기준) */
+  function lensWidest(id) {
+    const i = lensInfo?.lenses?.[id];
+    return i ? i.factor * (i.zoomMin / i.zoomAt) : null;
+  }
+  /** 저장된 비교 결과가 지금 기기의 후면 렌즈들과 맞는지 */
+  function lensInfoFits() {
+    return !!lensInfo && backCams.length > 1 && backCams.filter((d) => !TELE.test(d.label)).every((d) => lensInfo.lenses[d.deviceId]);
+  }
+  /** 화면에 보이는 배율 (주 렌즈 1배 기준, 초광각이면 0.5배 정도) */
+  function displayZoom() {
+    const i = !useFront && lensId ? lensInfo?.lenses?.[lensId] : null;
+    return (i ? i.factor * (zoom / i.zoomAt) : zoom) * dz;
+  }
+  function widestHint() {
+    if (useFront) return `전면 카메라는 지금(${displayZoom().toFixed(1)}×)이 가장 넓어요. 더 멀리 보려면 뒤로 물러나세요`;
+    if (backCams.length < 2) return `이 휴대폰 브라우저는 초광각 렌즈를 쓸 수 없어 지금(${displayZoom().toFixed(1)}×)이 가장 넓어요`;
+    return `가장 넓게 보는 중이에요 (${displayZoom().toFixed(1)}×). 더 멀리 보려면 뒤로 물러나세요`;
+  }
+
+  /** 한 단계 확대(+1)/축소(-1). 바뀌었으면 true. 줌 아웃 끝에서는 더 넓은 렌즈로 바꿈 */
   function stepZoom(dir, auto = false) {
     if (dir < 0) {
       if (zoomCap && zoom > zoomCap.min + EPS) { applyZoom(zoom / ZOOM_STEP); return true; }
       if (dz > dzMin() + EPS) { setDz(dz / ZOOM_STEP); return true; }
+      const w = widerLens();
+      if (w) { switchLens(w.deviceId); return true; }
       return false;
     }
     if (dz < 1 - EPS) { setDz(Math.min(1, dz * ZOOM_STEP)); return true; }
@@ -233,10 +288,23 @@ export function CameraScreen(root, ex, nav) {
     return false;
   }
 
-  /** 최대한 멀리 보기 */
-  function goWidest() {
+  /** 최대한 멀리 보기 (가장 넓은 렌즈 + 가장 작은 배율). 바뀐 것이 있으면 true */
+  function goWidest(manual = false, lensSwitch = true) {
+    const w = lensSwitch && widerLens();
+    if (w) { switchLens(w.deviceId); return true; }
+    const changed = !lensAtWidest();
     if (zoomCap) applyZoom(zoomCap.min);
     setDz(dzMin());
+    if (manual && changed) toast(`가장 넓게 보는 중이에요 (${displayZoom().toFixed(1)}×)`);
+    return changed;
+  }
+
+  function switchLens(id) {
+    lensId = id;
+    lastZoomAt = performance.now() + 1500; // 렌즈 바꾸는 동안 자동 조절 쉬기
+    pendingWidest = true;
+    smoother.reset(); lm.reset(); maskSm.reset();
+    startCamera().then(() => { if (stream) toast(`렌즈를 바꿨어요 (${displayZoom().toFixed(1)}×)`); });
   }
 
   async function applyZoom(z) {
@@ -263,7 +331,7 @@ export function CameraScreen(root, ex, nav) {
 
   /** 몸 크기에 맞춰 자동으로 확대/축소 (측정 중에는 고정) */
   function autoAdjustZoom(now) {
-    if (!autoZoom || zoomBusy || phase !== "IDLE" && phase !== "COUNTDOWN" || !distance) return;
+    if (!autoZoom || zoomBusy || scanning || phase !== "IDLE" && phase !== "COUNTDOWN" || !distance) return;
     if (now - lastZoomAt < ZOOM_EVERY_MS) return;
     if (distance.state === "near") { if (stepZoom(-1, true)) lastZoomAt = now; }
     else if (distance.span < ZOOM_IN_BELOW) { if (stepZoom(1, true)) lastZoomAt = now; }
@@ -271,7 +339,7 @@ export function CameraScreen(root, ex, nav) {
 
   function renderZoom() {
     zoomEl.hidden = !stream && !window.__healthTestFeed;
-    zoomVal.textContent = `${(zoom * dz).toFixed(1)}×`;
+    zoomVal.textContent = `${displayZoom().toFixed(1)}×`;
     const a = zoomEl.querySelector('[data-zoom="auto"]');
     a.classList.toggle("on", autoZoom);
     a.setAttribute("aria-pressed", String(autoZoom));
@@ -280,23 +348,24 @@ export function CameraScreen(root, ex, nav) {
     lens.hidden = useFront || backCams.length < 2;
     if (!lens.hidden) {
       const i = Math.max(0, backCams.findIndex((d) => d.deviceId === lensId));
-      lens.innerHTML = `렌즈<br>${i + 1}/${backCams.length}`;
+      lens.innerHTML = scanning ? "찾는<br>중" : lensInfoFits() ? `렌즈<br>${i + 1}/${backCams.length}` : "넓은<br>렌즈";
     }
   }
 
   // ---------- 후면 렌즈 (초광각 고르기) ----------
-  async function refreshLenses() {
+  async function refreshLenses(opts = {}) {
     if (useFront || !navigator.mediaDevices?.enumerateDevices) return;
     try {
       const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
       backCams = all.filter((d) => /back|rear|environment|후면|후방/i.test(d.label));
       const cur = stream?.getVideoTracks?.()[0]?.getSettings?.().deviceId;
       if (!lensId && cur) lensId = cur;
-      // 처음 후면 카메라를 켤 때 초광각 렌즈가 있으면 그것으로 (가장 넓게 보이도록)
-      if (!lensAutoTried) {
+      if (!defaultBackId && cur) defaultBackId = lensInfoFits() ? lensInfo.ref : cur;
+      // 처음 후면 카메라를 켤 때: 비교 결과가 있으면 가장 넓은 렌즈로, 없으면 이름이 '초광각'인 렌즈로
+      if (!lensAutoTried && !opts.scan) {
         lensAutoTried = true;
-        const ultra = backCams.find((d) => ULTRA_WIDE.test(d.label));
-        if (ultra && ultra.deviceId !== cur) { lensId = ultra.deviceId; startCamera(); return; }
+        const w = widerLens() || (!lensInfoFits() && backCams.find((d) => ULTRA_WIDE.test(d.label) && d.deviceId !== cur));
+        if (w && w.deviceId !== cur) { switchLens(w.deviceId); return; }
       }
     } catch { /* 목록을 못 받으면 렌즈 버튼 없음 */ }
     renderZoom();
@@ -306,13 +375,83 @@ export function CameraScreen(root, ex, nav) {
     if (backCams.length < 2) return;
     const i = backCams.findIndex((d) => d.deviceId === lensId);
     const next = backCams[(i + 1) % backCams.length];
-    lensId = next.deviceId;
-    toast(`렌즈 ${(i + 1) % backCams.length + 1}/${backCams.length}${ULTRA_WIDE.test(next.label) ? " (초광각)" : ""}`);
-    pendingWidest = true;
-    startCamera();
+    switchLens(next.deviceId);
   }
 
-  async function startCamera() {
+  /** 몸통 길이(영상 대각선 대비)를 ms 동안 재서 가운데 값 반환. 사람이 안 보이면 null */
+  function sampleTorso(ms) {
+    return new Promise((resolve) => {
+      const vals = [], t0 = performance.now();
+      scanSampler = (f) => {
+        if (performance.now() - t0 < 500) return; // 카메라가 안정될 때까지
+        const s = f.skeleton, ok = (j) => s[j] && s[j].conf >= MIN_CONF;
+        if (!["L_SHOULDER", "R_SHOULDER", "L_HIP", "R_HIP"].every(ok)) return;
+        const sx = (s.L_SHOULDER.x + s.R_SHOULDER.x) / 2, sy = (s.L_SHOULDER.y + s.R_SHOULDER.y) / 2;
+        const hx = (s.L_HIP.x + s.R_HIP.x) / 2, hy = (s.L_HIP.y + s.R_HIP.y) / 2;
+        vals.push(Math.hypot(sx - hx, sy - hy) / Math.hypot(f.imageWidth, f.imageHeight));
+      };
+      later(() => {
+        scanSampler = null;
+        vals.sort((a, b) => a - b);
+        resolve(vals.length >= 5 ? vals[vals.length >> 1] : null);
+      }, ms);
+    });
+  }
+
+  /** 후면 렌즈를 하나씩 켜서 몸통 크기를 비교 → 가장 넓게 찍히는 렌즈를 고르고 배율(0.5× 등)을 기억 */
+  async function scanLenses() {
+    if (scanning || useFront || phase !== "IDLE") return;
+    const cams = backCams.filter((d) => !TELE.test(d.label));
+    if (cams.length < 2) return;
+    scanning = true;
+    scanTried = true;
+    updateStartButton();
+    renderZoom();
+    const ref = defaultBackId || cams[0].deviceId;
+    const results = {};
+    try {
+      for (let i = 0; i < cams.length; i++) {
+        if (destroyed || useFront) break;
+        const msg = `<div class="cam-msg"><span class="spinner"></span>가장 넓게 찍히는 렌즈를 찾는 중… (${i + 1}/${cams.length})<br><small>몸 전체가 보이게 그대로 서 계세요</small></div>`;
+        showCenter(msg);
+        lensId = cams[i].deviceId;
+        lm.reset(); maskSm.reset();
+        await startCamera({ scan: true });
+        showCenter(msg);
+        if (!stream) continue;
+        pendingWidest = false;
+        dz = 1; applyVideoTransform();
+        // 기준 렌즈는 1배, 나머지는 가장 작은 배율에서 잰다
+        const isRef = lensId === ref;
+        if (zoomCap) await applyZoom(isRef ? Math.min(zoomCap.max, Math.max(zoomCap.min, 1)) : zoomCap.min);
+        const r = await sampleTorso(1600);
+        if (r) results[lensId] = { r, zoomAt: zoomCap ? zoom : 1, zoomMin: zoomCap ? zoomCap.min : 1 };
+      }
+    } finally {
+      scanning = false;
+    }
+    if (destroyed || useFront) return;
+    const refR = results[ref]?.r;
+    if (refR && Object.keys(results).length > 1) {
+      lensInfo = { ref, lenses: {} };
+      for (const [id, v] of Object.entries(results)) lensInfo.lenses[id] = { factor: v.r / refR, zoomAt: v.zoomAt, zoomMin: v.zoomMin };
+      // 망원처럼 재지 못한 렌즈는 비교에서 빠지지 않게 기준 이상으로 기록
+      for (const d of backCams) if (!lensInfo.lenses[d.deviceId]) lensInfo.lenses[d.deviceId] = { factor: 2, zoomAt: 1, zoomMin: 1 };
+      saveLensInfo(lensInfo);
+      let best = ref;
+      for (const id of Object.keys(lensInfo.lenses)) if (lensWidest(id) < lensWidest(best)) best = id;
+      showCenter("");
+      lensId = null;
+      switchLens(best);
+    } else {
+      showCenter("");
+      toast("렌즈를 비교하지 못했어요. 몸 전체가 보이게 서서 '넓은 렌즈' 버튼을 눌러 주세요.");
+      switchLens(ref);
+    }
+    updateStartButton();
+  }
+
+  async function startCamera(opts = {}) {
     stopStream();
     updateStartButton();
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -343,11 +482,11 @@ export function CameraScreen(root, ex, nav) {
       setupZoom();
       pendingWidest = true; // 처음에는 최대한 넓게(멀리) 보기
       applyVideoTransform();
-      refreshLenses();
+      await refreshLenses(opts);
       if (!landmarker) showCenter(`<div class="cam-msg"><span class="spinner"></span>자세 인식 모델을 불러오는 중…<br><small>처음 한 번은 몇 초 걸려요</small></div>`);
       else showCenter("");
     } catch (e) {
-      if (!useFront && lensId && e?.name === "OverconstrainedError") { lensId = null; startCamera(); return; }
+      if (!useFront && lensId && e?.name === "OverconstrainedError") { lensId = null; return startCamera(opts); }
       console.error(e);
       const denied = e?.name === "NotAllowedError" || e?.name === "SecurityError";
       const missing = e?.name === "NotFoundError" || e?.name === "OverconstrainedError";
@@ -413,7 +552,14 @@ export function CameraScreen(root, ex, nav) {
     const e = evaluate(template, f.skeleton);
     frame = f; ev = e;
     body = checkFullBody(template, f.skeleton, f.imageWidth, f.imageHeight);
-    if (pendingWidest && f.imageWidth) { pendingWidest = false; goWidest(); }
+    scanSampler?.(f);
+    // 카메라를 켠 직후: 지금 렌즈에서 가장 넓게 (렌즈 자체는 바꾸지 않음 — 사용자가 고른 렌즈 유지)
+    if (pendingWidest && f.imageWidth && !scanning) { pendingWidest = false; goWidest(false, false); }
+    // 후면 렌즈가 여러 개인데 아직 비교한 적이 없으면, 사람이 1초 이상 보일 때 한 번 자동으로 찾기
+    const seen = f.skeleton.L_HIP?.conf >= MIN_CONF && f.skeleton.L_SHOULDER?.conf >= MIN_CONF;
+    personSince = seen ? personSince || now : 0;
+    if (!scanTried && !scanning && !useFront && phase === "IDLE" && personSince && now - personSince > 1000
+        && backCams.filter((d) => !TELE.test(d.label)).length > 1 && !lensInfoFits()) scanLenses();
     else if (dz < dzMin() - EPS) setDz(dz); // 화면 회전 등으로 범위가 바뀌면 맞춤
     updateShape(f);
     autoAdjustZoom(now);
