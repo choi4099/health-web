@@ -162,9 +162,20 @@ svg { flex: none; }
 .tips { margin: 8px 0 0; padding-left: 18px; }
 
 /* ---------- 카메라 ---------- */
-.cam { position: fixed; inset: 0; background: #000; color: #fff; overflow: hidden; }
+/* 휴대폰 화면 크기에 고정: 주소창이 나타나거나 숨어도 정확히 화면 높이(dvh), 스크롤·확대·당겨서 새로고침 없음 */
+html:has(body.dark-screen) { overflow: hidden; overscroll-behavior: none; height: 100%; }
+body.dark-screen { position: fixed; inset: 0; overscroll-behavior: none; }
+.cam {
+  position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh;
+  background: #000; color: #fff; overflow: hidden;
+  touch-action: none; overscroll-behavior: none;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.cam button { touch-action: manipulation; }
 .cam-video, .cam-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
 .cam-video { object-fit: cover; }
+.cam-bg { filter: blur(22px) brightness(.5); }
+.cam-bg[hidden] { display: none; }
 .cam-video.mirror { transform: scaleX(-1); }
 .cam-top { position: absolute; top: 0; left: 0; right: 0; padding: calc(8px + var(--safe-top)) 8px 8px; background: linear-gradient(to bottom, rgba(0,0,0,.55), rgba(0,0,0,0)); }
 .cam-bar { display: flex; align-items: center; gap: 4px; }
@@ -205,7 +216,16 @@ svg { flex: none; }
 .countdown { font-size: 96px; font-weight: 700; text-shadow: 0 2px 12px rgba(0,0,0,.6); }
 .recording { background: rgba(255,255,255,.88); border-radius: 8px; padding: 12px; font-weight: 700; }
 .cam-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 12px 12px calc(12px + var(--safe-bottom)); display: flex; flex-direction: column; gap: 10px; max-width: 720px; margin: 0 auto; }
-.feedback { background: rgba(0,0,0,.55); border-radius: 12px; padding: 12px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; min-height: 48px; }
+.feedback { background: rgba(0,0,0,.55); border-radius: 12px; padding: 12px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; min-height: 48px;  max-height: 28vh; max-height: 28dvh; overflow: hidden; }
+/* 가로 화면(키가 낮은 화면): 안내와 버튼을 한 줄로 */
+@media (orientation: landscape) and (max-height: 560px) {
+  .cam-top { padding-top: calc(4px + var(--safe-top)); }
+  .cam-guide { display: none; }
+  .cam-bottom { flex-direction: row; align-items: flex-end; max-width: none; padding-left: calc(12px + env(safe-area-inset-left, 0px)); padding-right: calc(12px + env(safe-area-inset-right, 0px)); }
+  .cam-bottom .feedback { flex: 1; max-height: 34dvh; }
+  .cam-controls { flex: 0 0 auto; width: min(320px, 42vw); }
+  .rep-flash { top: calc(90px + var(--safe-top)); }
+}
 .fb-good { color: var(--good); font-weight: 700; filter: brightness(1.3); }
 /* 거리 안내 */
 .dist-chip {

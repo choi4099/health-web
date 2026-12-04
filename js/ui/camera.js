@@ -56,12 +56,14 @@ export function CameraScreen(root, ex, nav) {
   let zoomCap = null, zoom = 1, autoZoom = true, zoomBusy = false, lastZoomAt = 0;
   // 화면 배율 dz: 1 = 화면 꽉 채우기(가장자리 잘림), 1 미만 = 카메라에 찍힌 전체를 넓게 보기(줌 아웃)
   let dz = 1, pendingWidest = true;
+  const EPS = 0.01;
   // 후면 렌즈 (초광각 등 여러 개인 기기)
   let backCams = [], lensId = null, lensAutoTried = false;
 
   root.innerHTML = `
     <div class="cam">
-      <video class="cam-video mirror" playsinline muted autoplay></video>
+      <video class="cam-video cam-bg mirror" playsinline muted autoplay aria-hidden="true"></video>
+      <video class="cam-video cam-main mirror" playsinline muted autoplay></video>
       <canvas class="cam-overlay"></canvas>
       <div class="cam-top">
         <div class="cam-bar">
@@ -96,7 +98,8 @@ export function CameraScreen(root, ex, nav) {
     </div>`;
 
   const $ = (sel) => root.querySelector(sel);
-  const video = $(".cam-video");
+  const video = $(".cam-main");
+  const bgVideo = $(".cam-bg"); // 가로 화면에서 좌우 빈 곳을 흐린 영상으로 채움
   const canvas = $(".cam-overlay");
   const liveEl = $('[data-el="live"]');
   const statusEl = $('[data-el="status"]');
@@ -164,13 +167,15 @@ export function CameraScreen(root, ex, nav) {
   function stopStream() {
     if (stream) stream.getTracks().forEach((t) => t.stop());
     stream = null;
+    bgVideo.srcObject = null;
     zoomCap = null;
     renderZoom();
   }
 
   // ---------- 확대/축소 (거리 맞추기) ----------
-  // 줌 아웃(멀리 보기)은 ① 카메라 자체 축소(초광각을 지원하면 1배 미만) ② 화면 넓게 보기(잘리던 가장자리까지 표시) 순서로,
-  // 줌 인은 그 반대 순서로 적용한다. 화면 배율은 표시만 바꾸므로 인식에는 영향이 없다.
+  // 카메라 화면은 항상 휴대폰 화면 전체를 채운다 (작아지지 않음).
+  // 줌 아웃(멀리 보기)은 ① 카메라 자체 축소(초광각을 지원하면 1배 미만) ② 센서 전체 화각 사용(잘림 없는 원본 영상)
+  // ③ 가로 화면일 때만 머리~발이 다 들어오게 맞춤(좌우 빈 곳은 흐린 영상으로 채움) 으로 한다.
   function setupZoom() {
     const track = stream?.getVideoTracks?.()[0];
     let caps = {};
@@ -188,16 +193,23 @@ export function CameraScreen(root, ex, nav) {
     return [video.videoWidth, video.videoHeight];
   }
 
-  /** 가장 넓게 볼 때의 화면 배율 (찍힌 영상 전체가 화면에 들어오는 배율) */
+  /**
+   * 가장 넓게 볼 때의 화면 배율.
+   * 세로 화면은 이미 영상의 위아래 전체가 보이므로 1 (줄여도 더 보이는 것 없이 작아지기만 함).
+   * 가로 화면은 위아래가 잘리므로 머리~발이 다 들어오는 배율까지 줄인다.
+   */
   function dzMin() {
     const [iw, ih] = imageSize();
     const w = canvas.clientWidth, h = canvas.clientHeight;
     if (!iw || !ih || !w || !h) return 1;
-    return Math.min(w / iw, h / ih) / Math.max(w / iw, h / ih);
+    return Math.min(1, (h / ih) / Math.max(w / iw, h / ih));
   }
 
   function applyVideoTransform() {
-    video.style.transform = `${useFront ? "scaleX(-1) " : ""}scale(${dz})`;
+    const m = useFront ? "scaleX(-1) " : "";
+    video.style.transform = `${m}scale(${dz})`;
+    bgVideo.style.transform = `${m}scale(1.08)`;
+    bgVideo.hidden = dz >= 1 - EPS;
   }
 
   function setDz(v) {
@@ -206,7 +218,6 @@ export function CameraScreen(root, ex, nav) {
     renderZoom();
   }
 
-  const EPS = 0.01;
   const atWidest = () => (!zoomCap || zoom <= zoomCap.min + EPS) && dz <= dzMin() + EPS;
 
   /** 한 단계 확대(+1)/축소(-1). 바뀌었으면 true */
@@ -317,11 +328,15 @@ export function CameraScreen(root, ex, nav) {
         video: {
           ...(!useFront && lensId ? { deviceId: { exact: lensId } } : { facingMode: useFront ? "user" : "environment" }),
           width: { ideal: 1280 }, height: { ideal: 960 }, aspectRatio: { ideal: 4 / 3 }, zoom: true,
+          // 브라우저가 영상을 잘라 비율을 맞추지 않게 (카메라 센서가 찍는 화각 그대로 = 더 넓게)
+          resizeMode: { ideal: "none" },
         },
       });
       if (destroyed) { s.getTracks().forEach((t) => t.stop()); return; }
       stream = s;
       video.srcObject = s;
+      bgVideo.srcObject = s;
+      bgVideo.play().catch(() => {});
       video.classList.toggle("mirror", useFront);
       flipLabel.textContent = useFront ? "전면" : "후면";
       await video.play().catch(() => {});
@@ -700,6 +715,17 @@ export function CameraScreen(root, ex, nav) {
     updateStartButton();
   }
 
+  // ---------- 화면 고정: 확대/스크롤/당겨서 새로고침 막기 ----------
+  const vpMeta = document.querySelector('meta[name="viewport"]');
+  const vpOld = vpMeta?.getAttribute("content");
+  vpMeta?.setAttribute("content", "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover");
+  const blockGesture = (e) => e.preventDefault();
+  const blockMultiTouch = (e) => { if (e.touches.length > 1) e.preventDefault(); };
+  document.addEventListener("gesturestart", blockGesture, { passive: false });   // 아이폰 두 손가락 확대
+  document.addEventListener("touchmove", blockMultiTouch, { passive: false });
+  const onResize = () => { if (!destroyed && dz < dzMin() - EPS) setDz(dz); };
+  window.addEventListener("resize", onResize);
+
   // ---------- 시작 ----------
   startCamera();
   startModel();
@@ -712,7 +738,12 @@ export function CameraScreen(root, ex, nav) {
     timers.forEach(clearTimeout);
     stopStream();
     video.srcObject = null;
+    bgVideo.srcObject = null;
     document.removeEventListener("visibilitychange", onVisibility);
+    document.removeEventListener("gesturestart", blockGesture);
+    document.removeEventListener("touchmove", blockMultiTouch);
+    window.removeEventListener("resize", onResize);
+    if (vpOld) vpMeta.setAttribute("content", vpOld);
     wakeLock?.release?.().catch(() => {});
     smoother.reset();
   };
