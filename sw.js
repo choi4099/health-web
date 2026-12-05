@@ -2,7 +2,7 @@
 // - 앱 파일: 인터넷이 되면 항상 서버에 새 버전이 있는지 확인, 안 되면 저장된 파일 사용
 // - 자세 인식 모델·라이브러리(CDN): 한 번 받으면 저장해 두고 재사용 (업데이트해도 다시 받지 않음)
 // 앱을 고친 뒤 VERSION 을 올리면 열려 있는 앱도 새 버전으로 바뀝니다.
-const VERSION = "health-v7";
+const VERSION = "health-v8";
 const APP_CACHE = `${VERSION}-app`;
 const CDN_CACHE = "health-v1-cdn"; // 이름 고정: 모델 파일(약 9MB)을 다시 받지 않도록
 const CDN_HOSTS = ["cdn.jsdelivr.net", "storage.googleapis.com"];
@@ -27,7 +27,8 @@ self.addEventListener("install", (e) => {
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== APP_CACHE && k !== CDN_CACHE).map((k) => caches.delete(k))))
+      // 이 앱(health-)의 예전 캐시만 지움. 같은 github.io 주소의 다른 앱(요가·자전거 등) 캐시는 그대로 둠
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("health-") && k !== APP_CACHE && k !== CDN_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

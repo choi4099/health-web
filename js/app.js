@@ -349,10 +349,14 @@ function renderSettings() {
   });
   app.querySelector('[data-act="clear"]').onclick = async () => {
     if (!confirm("저장된 모델 파일과 설정을 모두 지울까요? 되돌릴 수 없어요.")) return;
+    // 같은 github.io 주소에 올린 다른 앱(요가·자전거 등)의 데이터는 건드리지 않고 이 앱 것만 지움
     try {
-      if (window.caches) for (const k of await caches.keys()) await caches.delete(k);
-      if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
-      localStorage.clear();
+      if (window.caches) for (const k of await caches.keys()) if (k.startsWith("health-")) await caches.delete(k);
+      if (navigator.serviceWorker) {
+        const mine = new URL("./", location.href).href;
+        for (const r of await navigator.serviceWorker.getRegistrations()) if (r.scope === mine) await r.unregister();
+      }
+      for (const k of Object.keys(localStorage)) if (k.startsWith("health.")) localStorage.removeItem(k);
     } catch (e) { console.error(e); }
     toast("삭제했어요. 화면을 새로 고칩니다.");
     setTimeout(() => location.reload(), 1200);
